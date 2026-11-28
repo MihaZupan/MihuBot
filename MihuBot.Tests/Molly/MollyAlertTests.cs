@@ -577,6 +577,22 @@ public sealed class MollyAlertTests : IClassFixture<MollyServiceFixture>
             ? $$$"""{"id":"{{{id}}}","type":"integrity","data":{"check":"{{{check}}}","requestServerLock":{{{(requestServerLock ? "true" : "false")}}}}}"""
             : $$$"""{"id":"{{{id}}}","type":"integrity","data":{"check":"{{{check}}}","detail":"{{{detail}}}","requestServerLock":{{{(requestServerLock ? "true" : "false")}}}}}""");
 
+    [Theory]
+    [InlineData("adb", false, false)]
+    [InlineData("screen_lock_disabled", false, false)]
+    [InlineData("adb", true, true)]
+    [InlineData("screen_lock_disabled", true, true)]
+    [InlineData("usb", false, true)]
+    [InlineData("airplane_mode", false, true)]
+    [InlineData("sim", true, true)]
+    [InlineData("developer_mode", true, true)]
+    public void IntegrityAlert_InfersMonitoredAreaFromCheckAndLockRequest(string check, bool requestServerLock, bool expected)
+    {
+        var alert = new MollyIntegrityAlert { Check = check, RequestServerLock = requestServerLock };
+
+        Assert.Equal(expected, alert.IsInMonitoredArea);
+    }
+
     [Fact]
     public async Task IntegrityAlert_WithoutServerLock_IsStoredAndDoesNotLockEntry()
     {

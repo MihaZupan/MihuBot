@@ -370,6 +370,7 @@ public sealed class MollyService
     /// <summary>
     /// Announces a device integrity alert. Per-device notifications are rate-limited, except when
     /// the alert caused a server lock transition, which is always flagged to Discord Debug.
+    /// Emails are only sent for alerts from inside a monitored area.
     /// </summary>
     private async Task ReportIntegrityAlertAsync(MollyDbEntry entry, MollyIntegrityAlert integrity, bool serverLockTransitioned)
     {
@@ -412,7 +413,11 @@ public sealed class MollyService
         }
 
         await NotifyDebugAsync(subject);
-        await SendAlertEmailAsync(subject, emailBody);
+
+        if (integrity.IsInMonitoredArea)
+        {
+            await SendAlertEmailAsync(subject, emailBody);
+        }
     }
 
     private async Task NotifyDebugAsync(string message)

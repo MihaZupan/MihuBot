@@ -24,6 +24,15 @@ public sealed class MollyIntegrityAlert
 
     public bool IsValid => !string.IsNullOrWhiteSpace(Check);
 
+    /// <summary>
+    /// Whether the device was inside a monitored area. The payload doesn't say, so this follows the
+    /// client's policy: only <c>adb</c> and <c>screen_lock_disabled</c> are reported everywhere, and
+    /// they request a server lock exactly when inside one. Every other check is only reported from inside.
+    /// </summary>
+    public bool IsInMonitoredArea =>
+        RequestServerLock ||
+        Check?.Trim() is not ("adb" or "screen_lock_disabled");
+
     /// <summary>A one-line description for the dashboard, or null if there's no usable check name.</summary>
     public string? Summary
     {
