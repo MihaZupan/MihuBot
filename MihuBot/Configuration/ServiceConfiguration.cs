@@ -76,6 +76,19 @@ public sealed class ServiceConfiguration(IConfigurationService configuration)
         set => Set(nameof(DisableRuntimeUtilsApiSubmissions), value);
     }
 
+    /// <summary>Stops sampling Helix queue delays. Helix jobs then always use the default queue.</summary>
+    public bool DisableHelixAvailabilityChecks
+    {
+        get => Get(nameof(DisableHelixAvailabilityChecks));
+        set => Set(nameof(DisableHelixAvailabilityChecks), value);
+    }
+
+    public bool DisableCoreRootGenerationJobs
+    {
+        get => Get(nameof(DisableCoreRootGenerationJobs));
+        set => Set(nameof(DisableCoreRootGenerationJobs), value);
+    }
+
     /// <summary>Stops Molly devices from requesting registration tokens. The Molly dashboard can still issue them.</summary>
     public bool DisableMollyDeviceRegistrationTokens
     {

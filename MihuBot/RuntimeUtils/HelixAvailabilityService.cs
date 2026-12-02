@@ -1,4 +1,5 @@
 using System.Net.Http.Json;
+using MihuBot.Configuration;
 
 namespace MihuBot.RuntimeUtils;
 
@@ -47,11 +48,12 @@ public sealed class HelixAvailabilityService : PeriodicBackgroundService
 
     private readonly HttpClient _http;
     private readonly Logger _logger;
+    private readonly ServiceConfiguration _serviceConfiguration;
 
     /// <summary>Last observed delay of every queue we track. Replaced wholesale on every refresh.</summary>
     private volatile Dictionary<string, TimeSpan> _estimatedDelays = [];
 
-    public HelixAvailabilityService(HttpClient http, Logger logger)
+    public HelixAvailabilityService(HttpClient http, Logger logger, ServiceConfiguration serviceConfiguration)
         : base(new PeriodicTaskOptions
         {
             Interval = RefreshInterval,
@@ -61,10 +63,17 @@ public sealed class HelixAvailabilityService : PeriodicBackgroundService
     {
         _http = http;
         _logger = logger;
+        _serviceConfiguration = serviceConfiguration;
     }
 
     protected override async Task RunIterationAsync(CancellationToken cancellationToken)
     {
+        if (_serviceConfiguration.DisableHelixAvailabilityChecks)
+        {
+            _estimatedDelays = [];
+            return;
+        }
+
         Dictionary<string, TimeSpan> delays = await GetEstimatedDelaysAsync(cancellationToken);
 
         _estimatedDelays = delays;
@@ -204,8 +213,15 @@ public sealed class HelixAvailabilityService : PeriodicBackgroundService
     {
         ArgumentOutOfRangeException.ThrowIfZero(candidates.Count);
 
-        Dictionary<string, TimeSpan> delays = _estimatedDelays;
         string preferred = candidates[0];
+
+        if (_serviceConfiguration.DisableHelixAvailabilityChecks)
+        {
+            explanation = "Helix availability checks are disabled, using the default queue";
+            return preferred;
+        }
+
+        Dictionary<string, TimeSpan> delays = _estimatedDelays;
 
         List<(string QueueId, TimeSpan Estimate)> ranked =
         [

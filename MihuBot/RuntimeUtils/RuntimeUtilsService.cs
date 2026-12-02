@@ -349,6 +349,12 @@ public sealed partial class RuntimeUtilsService : IHostedService
 
     private async Task StartCoreRootGenerationJobsAsync(CancellationToken cancellationToken)
     {
+        if (ServiceConfiguration.DisableCoreRootGenerationJobs)
+        {
+            Logger.DebugLog("Skipping CoreRoot generation jobs, they are disabled");
+            return;
+        }
+
         foreach (bool isArm in new[] { true, false })
         {
             try
