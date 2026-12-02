@@ -10,7 +10,7 @@ public sealed class OptionalFeaturesTests
     [InlineData(null, true)]
     [InlineData("true", true)]
     [InlineData("false", false)]
-    public void PersonalAzureSettingGatesPersonalServicesButNotWorkOrOtherIntegrations(string? setting, bool enabled)
+    public void PersonalAzureSettingGatesAzureServicesButNotOtherIntegrations(string? setting, bool enabled)
     {
         var keys = OptionalFeatures.All
             .SelectMany(feature => feature.Keys)
@@ -30,12 +30,10 @@ public sealed class OptionalFeaturesTests
             Assert.Equal(enabled, configuration.IsConfigured(feature));
         }
 
-        Assert.True(configuration.IsConfigured(OptionalFeatures.AzureOpenAIWork1));
-        Assert.True(configuration.IsConfigured(OptionalFeatures.AzureOpenAIWork2));
         Assert.True(configuration.IsConfigured(OptionalFeatures.GitHubDatabase));
         Assert.True(configuration.IsConfigured(OptionalFeatures.Hetzner));
-        Assert.True(configuration.IsOpenAIConfigured());
-        Assert.True(configuration.IsOpenAIEmbeddingConfigured());
+        Assert.Equal(enabled, configuration.IsOpenAIConfigured());
+        Assert.Equal(enabled, configuration.IsOpenAIEmbeddingConfigured());
     }
 
     [Theory]
@@ -69,18 +67,42 @@ public sealed class OptionalFeaturesTests
         Assert.Throws<InvalidOperationException>(() => new OpenAIService(configuration, new TestConfigurationService(), null!));
     }
 
-    [Theory]
-    [InlineData("Key2")]
-    [InlineData("Key3")]
-    [InlineData("WorkKey2")]
-    public void ChatOnlyEndpointsDoNotEnableEmbeddingDependentServices(string key)
+    [Fact]
+    public void PersonalChatEndpointDoesNotEnableEmbeddingDependentServices()
     {
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
-            [$"AzureOpenAI:{key}"] = "test-key",
+            ["AzureOpenAI:Key3"] = "test-key",
         }).Build();
 
         Assert.True(configuration.IsOpenAIConfigured());
         Assert.False(configuration.IsOpenAIEmbeddingConfigured());
+    }
+
+    [Fact]
+    public void PersonalEndpointWithoutDeploymentsDoesNotEnableOpenAI()
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["AzureOpenAI:Key2"] = "test-key",
+        }).Build();
+
+        Assert.True(configuration.IsConfigured(OptionalFeatures.AzureOpenAI2));
+        Assert.False(configuration.IsOpenAIConfigured());
+        Assert.False(configuration.IsOpenAIEmbeddingConfigured());
+    }
+
+    [Fact]
+    public void RetiredEndpointKeysDoNotEnableOpenAI()
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["AzureOpenAI:WorkKey1"] = "test-key",
+            ["AzureOpenAI:WorkKey2"] = "test-key",
+        }).Build();
+
+        Assert.False(configuration.IsOpenAIConfigured());
+        Assert.False(configuration.IsOpenAIEmbeddingConfigured());
+        Assert.Throws<InvalidOperationException>(() => new OpenAIService(configuration, new TestConfigurationService(), null!));
     }
 }

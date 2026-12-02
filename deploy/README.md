@@ -126,10 +126,9 @@ in `docker-compose.yml`, or as a `credentials.json` placed at
 `/data/credentials.json` (the runner copies it in and it survives updates).
 
 Set `Azure__PersonalEnabled=false` (or `Azure:PersonalEnabled` in `credentials.json`)
-and restart to disable personal Azure: Key Vault, VMs, storage, email, and personal
-OpenAI deployments. It defaults to `true`. Work OpenAI remains available; provide
-its keys and all other required secrets via environment variables or
-`credentials.json`, since Key Vault is skipped.
+and restart to disable personal Azure: Key Vault, VMs, storage, email, and OpenAI.
+It defaults to `true`. With Key Vault disabled, provide secrets for other integrations
+via environment variables or `credentials.json`.
 
 To keep personal Azure enabled but skip only Key Vault, set
 `Azure__KeyVaultEnabled=false` (defaults to `true`) and provide all secrets via
@@ -147,11 +146,9 @@ debug channel (see `MihuBot/Configuration/OptionalFeatures.cs`):
 | Configuration | Disabled without it |
 | --- | --- |
 | `Telemetry:Endpoint` | OTLP/HTTP trace and metric export |
-| `AzureOpenAI:Key` | Personal deployments at `mihubotai8467177614`; AI features require at least one enabled OpenAI endpoint |
-| `AzureOpenAI:Key2` | Personal deployments at `mihaz-m30zd4gd-eastus` |
-| `AzureOpenAI:Key3` | Personal GPT-6 Luna/Sol, GPT-6.1 Sol, GPT-6.2 Sol/Astra, and `gpt-audio-1.5` at `mizup-mud33obs-swedencentral`; required for the default personal chat model and song-audio clarification |
-| `AzureOpenAI:WorkKey1` | Work GPT-6 Luna/Sol, GPT-6.1 Sol, and embeddings at `issueshelperhu5783781236` |
-| `AzureOpenAI:WorkKey2` | Work GPT-5.6 and GPT-6 Astra at `mizup-ma441ssi-eastus2` |
+| `AzureOpenAI:Key` | Personal embeddings at `mihubotai8467177614` |
+| `AzureOpenAI:Key2` | Personal endpoint at `mihaz-m30zd4gd-eastus` (no deployments currently use it) |
+| `AzureOpenAI:Key3` | Personal chat, image generation, and song-audio clarification at `mizup-mud33obs-swedencentral` |
 | `AzureStorage:ConnectionString` | Archiving Discord attachments to blob storage (files stay on disk) |
 | `AzureStorage:ConnectionString-RuntimeUtils` | Fuzzing coverage reports and jitdiff extra assemblies |
 | `GitHub:Token` | All GitHub API access: runtime-utils jobs and their API/pages, data ingestion, notifications, self-update, `!runtimeutils` |

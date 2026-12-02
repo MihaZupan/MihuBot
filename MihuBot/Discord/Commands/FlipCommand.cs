@@ -29,7 +29,7 @@ public sealed class FlipCommand(OpenAIService? openAI = null) : CommandBase
             {
                 try
                 {
-                    using IChatClient chat = openAI.GetChat(OpenAIService.DefaultModel, work: false);
+                    using IChatClient chat = openAI.GetChat(OpenAIService.DefaultModel);
                     options = await GetEligibleOptionsAsync(options, chat, ctx.CancellationToken);
                 }
                 catch

@@ -62,7 +62,7 @@ public sealed class GitHubSearchService
         _db = db;
         _ingestionService = ingestionService;
         _openAi = openAi;
-        _embeddingGenerator = openAi.GetEmbeddingGenerator(GitHubDbContext.Defaults.EmbeddingModel, work: true);
+        _embeddingGenerator = openAi.GetEmbeddingGenerator(GitHubDbContext.Defaults.EmbeddingModel);
         _vectorStore = vectorStores.FirstOrDefault();
         _cache = cache;
         _configuration = configuration;
@@ -683,7 +683,7 @@ public sealed class GitHubSearchService
                 {
                     const int Retries = 3;
 
-                    using IChatClient fastClassifierChat = _openAi.GetChat(classifierModel, work: true);
+                    using IChatClient fastClassifierChat = _openAi.GetChat(classifierModel);
                     Stopwatch localStopwatch = Stopwatch.StartNew();
 
                     ChatResponse<IssueRelevance[]>? relevances = null;

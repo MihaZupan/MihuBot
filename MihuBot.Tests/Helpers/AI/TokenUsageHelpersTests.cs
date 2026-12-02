@@ -8,20 +8,17 @@ public sealed class TokenUsageHelpersTests
     [Fact]
     public void FormatUsageFooter_UsesSharedTokenAndCostFormatting()
     {
-        Assert.Equal("123.7k tokens in, 1.2k out • gpt-6.1-sol • ~$0.25 USD",
-            TokenUsageHelpers.FormatUsageFooter("gpt-6.1-sol-2026-09-29", 123_742, 1_234, 0.25m));
+        Assert.Equal("123.7k tokens in, 1.2k out • gpt-6-luna • ~$0.25 USD",
+            TokenUsageHelpers.FormatUsageFooter("gpt-6-luna-2026-09-22", 123_742, 1_234, 0.25m));
         Assert.Equal("unknown tokens in, 10 out • unknown-model • USD estimate unavailable",
             TokenUsageHelpers.FormatUsageFooter("unknown-model", null, 10, null));
     }
 
     [Theory]
-    [InlineData("gpt-6-astra", "1.5")]
-    [InlineData("GPT-6-ASTRA", "1.5")]
+    [InlineData("gpt-6.2-astra", "1.2")]
     [InlineData("gpt-6-luna", "0.015")]
-    [InlineData("gpt-6-sol", "0.3")]
-    [InlineData("gpt-6.1-sol", "0.3")]
-    [InlineData("GPT-6.1-SOL", "0.3")]
-    [InlineData("gpt-6.1-sol-2026-09-29", "0.3")]
+    [InlineData("gpt-6.2-sol", "0.3")]
+    [InlineData("GPT-6.2-SOL", "0.3")]
     [InlineData("gpt-6-luna-2026-09-22", "0.015")]
     [InlineData("GPT-6-Luna-2026-09-22", "0.015")]
     public void EstimateCostUsd_UsesModelRates(string model, string expected)
@@ -33,7 +30,7 @@ public sealed class TokenUsageHelpersTests
 
     [Theory]
     [InlineData("gpt-6-luna", "0.0078")]
-    [InlineData("gpt-6.1-sol", "0.148")]
+    [InlineData("gpt-6.2-sol", "0.148")]
     public void EstimateCostUsd_DiscountsCacheWithoutDoubleCountingReasoning(string model, string expected)
     {
         var usage = new UsageDetails
@@ -50,12 +47,10 @@ public sealed class TokenUsageHelpersTests
     [Theory]
     [InlineData("gpt-6-luna", 272_000, "0.0322")]
     [InlineData("gpt-6-luna", 272_001, "0.0619002")]
-    [InlineData("gpt-6-sol", 272_000, "0.644")]
-    [InlineData("gpt-6-sol", 272_001, "1.238004")]
-    [InlineData("gpt-6-astra", 272_000, "3.22")]
-    [InlineData("gpt-6-astra", 272_001, "6.19002")]
-    [InlineData("gpt-6.1-sol", 272_000, "0.644")]
-    [InlineData("gpt-6.1-sol", 272_001, "1.238004")]
+    [InlineData("gpt-6.2-astra", 272_000, "2.576")]
+    [InlineData("gpt-6.2-astra", 272_001, "4.952016")]
+    [InlineData("gpt-6.2-sol", 272_000, "0.644")]
+    [InlineData("gpt-6.2-sol", 272_001, "1.238004")]
     public void EstimateCostUsd_AppliesLongContextThreshold(string model, long inputTokens, string expected)
     {
         var usage = new UsageDetails { InputTokenCount = inputTokens, OutputTokenCount = 10_000 };
@@ -65,9 +60,8 @@ public sealed class TokenUsageHelpersTests
 
     [Theory]
     [InlineData("gpt-6-luna", "0.0315")]
-    [InlineData("gpt-6-sol", "0.63")]
-    [InlineData("gpt-6-astra", "3.15")]
-    [InlineData("gpt-6.1-sol", "0.59")]
+    [InlineData("gpt-6.2-astra", "2.36")]
+    [InlineData("gpt-6.2-sol", "0.59")]
     public void EstimateCostUsd_LongContextIncludesCachedTokens(string model, string expected)
     {
         var usage = new UsageDetails { InputTokenCount = 300_000, CachedInputTokenCount = 200_000, OutputTokenCount = 10_000 };
@@ -78,6 +72,7 @@ public sealed class TokenUsageHelpersTests
     [Theory]
     [InlineData(null)]
     [InlineData("unknown")]
+    [InlineData("gpt-6.1-sol-2026-09-29")]
     [InlineData("gpt-6-luna-custom")]
     [InlineData("gpt-6-luna-2026-99-99")]
     public void EstimateCostUsd_UnknownModelIsUnavailable(string? model)

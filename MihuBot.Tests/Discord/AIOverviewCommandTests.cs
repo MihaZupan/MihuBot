@@ -125,13 +125,13 @@ public sealed class AIOverviewCommandTests
         };
 
         Assert.Equal("100k tokens in, 10k out \u2022 gpt-6-luna \u2022 ~$0.02 USD",
-            AIOverviewCommand.FormatUsageFooter(response, "gpt-6-sol"));
+            AIOverviewCommand.FormatUsageFooter(response, "gpt-6.2-sol"));
     }
 
     [Theory]
     [InlineData("gpt-6-luna", "gpt-6-luna")]
     [InlineData("gpt-6-luna-2026-09-22", "gpt-6-luna")]
-    [InlineData("gpt-6-astra", "gpt-6-astra")]
+    [InlineData("gpt-6.2-astra", "gpt-6.2-astra")]
     [InlineData("gpt-6-luna-2026-02-30", "gpt-6-luna-2026-02-30")]
     public void FormatUsageFooter_FallsBackToClientModel(string model, string expectedModel)
     {

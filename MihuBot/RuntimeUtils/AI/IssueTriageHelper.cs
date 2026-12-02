@@ -289,7 +289,7 @@ public sealed class IssueTriageHelper(
 
             string candidatesJson = JsonSerializer.Serialize(candidateInfos, IssueInfoForPrompt.JsonOptions);
 
-            using IChatClient chatClient = OpenAI.GetChat(Model.Name, work: true);
+            using IChatClient chatClient = OpenAI.GetChat(Model.Name);
 
             string prompt =
                 $"""
@@ -472,7 +472,7 @@ public sealed class IssueTriageHelper(
             activity?.SetIssueContext(Issue);
             activity?.SetTag("gen_ai.request.model", Model.Name);
 
-            using IChatClient chatClient = OpenAI.GetChat(Model.Name, work: true);
+            using IChatClient chatClient = OpenAI.GetChat(Model.Name);
 
             string issueJson = (await IssueInfoForPrompt.CreateAsync(Issue, GitHubDb, cancellationToken, ContextLimitForIssueBody, ContextLimitForCommentBody, MaxCommentsPerIssue)).AsJson();
 
@@ -504,7 +504,7 @@ public sealed class IssueTriageHelper(
             activity?.SetTag("candidate.repository", candidate.Repository.FullName);
             activity?.SetTag("gen_ai.request.model", Model.Name);
 
-            using IChatClient chatClient = OpenAI.GetChat(Model.Name, work: true);
+            using IChatClient chatClient = OpenAI.GetChat(Model.Name);
 
             string candidateJson = (await IssueInfoForPrompt.CreateAsync(candidate, GitHubDb, cancellationToken, ContextLimitForIssueBody, ContextLimitForCommentBody, MaxCommentsPerIssue)).AsJson();
 

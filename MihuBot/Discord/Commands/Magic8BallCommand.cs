@@ -55,7 +55,7 @@ public sealed class Magic8BallCommand : CommandBase
         _configurationService = configurationService;
         // Optional - without it we can only match prompts by prefix.
         _embeddingGenerator = configuration.IsConfigured(OptionalFeatures.AzureOpenAI)
-            ? openAI.FirstOrDefault()?.GetEmbeddingGenerator(GitHubDbContext.Defaults.EmbeddingModel, work: false)
+            ? openAI.FirstOrDefault()?.GetEmbeddingGenerator(GitHubDbContext.Defaults.EmbeddingModel)
             : null;
         _commandAndAliases = Enumerable.Concat(Aliases, new string[] { Command }).ToArray();
     }

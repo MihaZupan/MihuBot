@@ -205,7 +205,7 @@ public sealed class AreaLabelDetector(
             rateLimitActivity?.SetSuccess();
         }
 
-        using var chat = openAI.GetResponsesChat(model, work: true);
+        using var chat = openAI.GetResponsesChat(model);
         var result = await GetPredictionResponseAsync(chat, prompt, options, cancellationToken, onPrompt);
 
         if (GetActualTokenCount(result.Usage) is { } actualTokens)

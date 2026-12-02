@@ -842,7 +842,7 @@ public sealed class DuplicatesCommand : CommandBase
 
         try
         {
-            using IChatClient chatClient = _openAI.GetChat(OpenAIService.DefaultModel, work: true);
+            using IChatClient chatClient = _openAI.GetChat(OpenAIService.DefaultModel);
 
             string issueJson = (await IssueInfoForPrompt.CreateAsync(issue, _db, cancellationToken, contextLimitForIssueBody: 1000, contextLimitForCommentBody: 200)).AsJson();
 
