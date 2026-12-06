@@ -326,6 +326,8 @@ static void ConfigureServices(WebApplicationBuilder builder, IServiceCollection 
         builder.Services.AddQdrantVectorStore();
     }
 
+    services.AddContractRegistryServices(builder.Configuration);
+
     if (gitHubAIEnabled)
     {
         services.AddSingleton<GitHubSearchService>();

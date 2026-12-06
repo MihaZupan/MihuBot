@@ -148,7 +148,7 @@ public sealed class GitHubSearchService
                     .DistinctBy(e => e.Comment?.Id)
                     .OrderBy(e => e.Comment?.CreatedAt ?? e.Issue.CreatedAt)
                     .ToArray(),
-                Score = EstimateCombinedScores(group.Select(r => r.Score).ToArray())
+                Score = VectorSearchHelper.EstimateCombinedScores(group.Select(r => r.Score).ToArray())
             })
             .Where(g => g.Score >= filters.MinScore)
             .Where(r => excludeIssueIds.Count == 0 || !excludeIssueIds.Contains(r.Issue.Id))
@@ -304,7 +304,7 @@ public sealed class GitHubSearchService
         results = results
             .Concat(await fullTextSearchTask)
             .GroupBy(r => (r.IssueId, r.SubIdentifier))
-            .Select(g => g.First() with { Score = EstimateCombinedScores([.. g.Select(e => e.Score)]) })
+            .Select(g => g.First() with { Score = VectorSearchHelper.EstimateCombinedScores([.. g.Select(e => e.Score)]) })
             .ToArray();
 
         activity?.AddEvent(new ActivityEvent("SearchResultsCombined", DateTimeOffset.UtcNow, new ActivityTagsCollection
@@ -410,7 +410,7 @@ public sealed class GitHubSearchService
             .Where(r => filters.PostFilter is null || filters.PostFilter(r))
             .GroupBy(r => r.Issue.Id)
             .Select(g => g.ToArray())
-            .Select(matches => new IssueResultGroup { Results = matches, Score = EstimateCombinedScores([.. matches.Select(m => m.Score)]) })
+            .Select(matches => new IssueResultGroup { Results = matches, Score = VectorSearchHelper.EstimateCombinedScores([.. matches.Select(m => m.Score)]) })
             .Where(r => r.Score >= filters.MinScore)
             .OrderByDescending(r => r.Score)
             .Take(options.MaxResults)
@@ -425,27 +425,6 @@ public sealed class GitHubSearchService
         activity?.SetSuccess();
 
         return new GitHubSearchResponse { Results = issueGroups, Timings = timings };
-    }
-
-    private static double EstimateCombinedScores(double[] scores)
-    {
-        ArgumentNullException.ThrowIfNull(scores);
-        ArgumentOutOfRangeException.ThrowIfZero(scores.Length);
-
-        double max = scores.Max();
-
-        // Boost issues with multiple potentially related comments.
-        double threshold = Math.Max(max * 0.75, 0.35);
-        int commentsOverThreshold = scores.Count(s => s >= threshold);
-
-        return BoostScore(max, Math.Pow(1.01, Math.Min(commentsOverThreshold, 10)));
-
-        static double BoostScore(double score, double factor)
-        {
-            double offset = 1 - score;
-            offset *= 1 / factor;
-            return Math.Clamp(1 - offset, 0, 1);
-        }
     }
 
     private async Task<RawSearchResult[]> VectorSearchAsync(string query, int topVectors, long repositoryFilter, SearchTimings timings, CancellationToken cancellationToken)
@@ -473,30 +452,24 @@ public sealed class GitHubSearchService
             ReadOnlyMemory<float> queryEmbedding = await _embeddingGenerator.GenerateVectorAsync(query, cancellationToken: CancellationToken.None);
             timings.EmbeddingGeneration = stopwatch.Elapsed;
 
-            VectorStoreCollection<Guid, SemanticSearchRecord> vectorCollection = _vectorStore.GetCollection<Guid, SemanticSearchRecord>(SearchCollectionName);
-
-            var results = new List<RawSearchResult>();
-
-            var options = new VectorSearchOptions<SemanticSearchRecord>
-            {
-                Filter = repositoryFilter > 0 ? record => record.RepositoryId == repositoryFilter : null,
-                IncludeVectors = false,
-            };
+            List<(SemanticSearchRecord Record, double Score)> hits = await VectorSearchHelper.SearchVectorCollectionAsync<SemanticSearchRecord>(
+                _vectorStore,
+                SearchCollectionName,
+                queryEmbedding,
+                topVectors,
+                filter: repositoryFilter > 0 ? record => record.RepositoryId == repositoryFilter : null,
+                minScore: 0.15,
+                cancellationToken: CancellationToken.None);
 
             double scoreMultiplier = VectorSearchScoreMultiplier;
+            RawSearchResult[] results = hits
+                .Select(h => new RawSearchResult(scoreMultiplier * h.Score, h.Record.RepositoryId, h.Record.IssueId, h.Record.SubIdentifier))
+                .ToArray();
 
-            await foreach (VectorSearchResult<SemanticSearchRecord> item in vectorCollection.SearchAsync(queryEmbedding, topVectors, options, cancellationToken: CancellationToken.None))
-            {
-                if (item.Score.HasValue && item.Score > 0.15)
-                {
-                    results.Add(new RawSearchResult(scoreMultiplier * item.Score.Value, item.Record.RepositoryId, item.Record.IssueId, item.Record.SubIdentifier));
-                }
-            }
-
-            queryActivity?.SetTag("results.count", results.Count);
+            queryActivity?.SetTag("results.count", results.Length);
             queryActivity?.SetSuccess();
 
-            return results.ToArray();
+            return results;
         }, new HybridCacheEntryOptions { Expiration = TimeSpan.FromHours(1) }, [nameof(GitHubSearchService)], cancellationToken);
 
         timings.VectorSearch = stopwatch.Elapsed - timings.EmbeddingGeneration;

@@ -96,6 +96,24 @@ public sealed class ServiceConfiguration(IConfigurationService configuration)
         set => Set(nameof(DisableMollyDeviceRegistrationTokens), value);
     }
 
+    public bool PauseContractRegistrySync
+    {
+        get => Get(nameof(PauseContractRegistrySync));
+        set => Set(nameof(PauseContractRegistrySync), value);
+    }
+
+    public bool PauseContractRegistryAttachmentSync
+    {
+        get => Get(nameof(PauseContractRegistryAttachmentSync));
+        set => Set(nameof(PauseContractRegistryAttachmentSync), value);
+    }
+
+    public bool PauseContractRegistryEmbeddings
+    {
+        get => Get(nameof(PauseContractRegistryEmbeddings));
+        set => Set(nameof(PauseContractRegistryEmbeddings), value);
+    }
+
     private bool Get(string name) => _configuration.GetOrDefault(null, name, false);
 
     private void Set(string name, bool value) => _configuration.Set(null, name, value.ToString());

@@ -62,6 +62,9 @@
             ("Molly device setup codes",    () => Services.DisableMollyDeviceRegistrationTokens, val => Services.DisableMollyDeviceRegistrationTokens = val),
             ("Helix availability checks",   () => Services.DisableHelixAvailabilityChecks,      val => Services.DisableHelixAvailabilityChecks = val),
             ("CoreRootGen jobs",            () => Services.DisableCoreRootGenerationJobs,       val => Services.DisableCoreRootGenerationJobs = val),
+            ("contract registry sync",      () => Services.PauseContractRegistrySync,           val => Services.PauseContractRegistrySync = val),
+            ("contract attachment sync",    () => Services.PauseContractRegistryAttachmentSync, val => Services.PauseContractRegistryAttachmentSync = val),
+            ("contract embeddings",         () => Services.PauseContractRegistryEmbeddings,     val => Services.PauseContractRegistryEmbeddings = val),
     ];
 
         _serviceInfoTimeSpanFields = typeof(ServiceInfo)

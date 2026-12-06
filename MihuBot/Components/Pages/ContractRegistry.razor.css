@@ -1,0 +1,52 @@
+.cr-container {
+    max-width: 1400px;
+}
+
+.cr-header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 1rem;
+    margin-bottom: 1rem;
+}
+
+.cr-status-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.9rem;
+}
+
+.cr-status-strip > span + span::before {
+    content: "·";
+    margin-right: 0.5rem;
+}
+
+.cr-subject-link {
+    color: #8ab4f8;
+    font-weight: 500;
+}
+
+.cr-subject-link:hover {
+    color: #aecbfa;
+    text-decoration: underline !important;
+}
+
+.cr-dl {
+    display: grid;
+    grid-template-columns: minmax(120px, 160px) 1fr;
+    gap: 0.35rem 0.75rem;
+    margin-bottom: 0;
+}
+
+.cr-dl dt {
+    color: #adb5bd;
+    font-weight: 500;
+}
+
+.cr-dl dd {
+    margin-bottom: 0;
+    overflow-wrap: anywhere;
+}

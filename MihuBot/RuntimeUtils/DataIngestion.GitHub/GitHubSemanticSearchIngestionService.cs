@@ -30,7 +30,7 @@ public sealed class GitHubSemanticSearchIngestionService : PeriodicBackgroundSer
     private readonly VectorStore _vectorStore;
     private readonly ServiceConfiguration _serviceConfiguration;
 
-    public static Tokenizer Tokenizer { get; } = TiktokenTokenizer.CreateForModel(GitHubDbContext.Defaults.EmbeddingModel);
+    public static Tokenizer Tokenizer => VectorSearchHelper.EmbeddingTokenizer;
 
     private const int IngestionBatchSize = 500;
     private const int IngestionPeriodMs = 5_000;
@@ -75,26 +75,7 @@ public sealed class GitHubSemanticSearchIngestionService : PeriodicBackgroundSer
 
     private async Task<(int DbUpdates, int Tokens)> UpdateIngestedEmbeddingsAndFtsAsync(CancellationToken cancellationToken)
     {
-        VectorStoreCollection<Guid, SemanticSearchRecord> vectorCollection = _vectorStore.GetCollection<Guid, SemanticSearchRecord>(UpdateCollectionName);
-
-        if (!await vectorCollection.CollectionExistsAsync(cancellationToken))
-        {
-            await _qdrantClient.CreateCollectionAsync(UpdateCollectionName,
-                vectorsConfig: new VectorParams
-                {
-                    Size = GitHubDbContext.Defaults.EmbeddingDimensions,
-                    Distance = Distance.Cosine,
-                    Memory = Memory.Cold,
-                },
-                quantizationConfig: new QuantizationConfig
-                {
-                    Scalar = new ScalarQuantization
-                    {
-                        Type = QuantizationType.Int8,
-                    }
-                },
-                cancellationToken: cancellationToken);
-        }
+        VectorStoreCollection<Guid, SemanticSearchRecord> vectorCollection = await VectorSearchHelper.EnsureCollectionAsync<SemanticSearchRecord>(_qdrantClient, _vectorStore, UpdateCollectionName, cancellationToken);
 
         await using GitHubDbContext db = await _db.CreateDbContextAsync(cancellationToken);
 
@@ -271,13 +252,11 @@ public sealed class GitHubSemanticSearchIngestionService : PeriodicBackgroundSer
 
         try
         {
-            int tokens = keyedSections.Sum(section => Tokenizer.CountTokens(section.Text));
-
-            List<Embedding<float>> embeddings = [];
-            foreach (string[] chunk in keyedSections.Select(section => section.Text).Chunk(100))
-            {
-                embeddings.AddRange(await _embeddingGenerator.GenerateAsync(chunk, cancellationToken: cancellationToken));
-            }
+            (List<Embedding<float>> embeddings, int tokens) = await VectorSearchHelper.GenerateEmbeddingsChunkedAsync(
+                _embeddingGenerator,
+                keyedSections.Select(section => section.Text).ToArray(),
+                chunkSize: 100,
+                cancellationToken: cancellationToken);
 
             SemanticSearchRecord[] newRecords = keyedSections.Zip(embeddings).Select(pair => new SemanticSearchRecord
             {

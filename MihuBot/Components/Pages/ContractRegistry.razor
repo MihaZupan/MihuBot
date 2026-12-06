@@ -1,0 +1,1294 @@
+@page "/contracts"
+@page "/contracts/{ContractRowId:long}"
+@using System.Globalization
+@using System.Net
+@using Microsoft.AspNetCore.WebUtilities
+@using Microsoft.Extensions.Primitives
+@implements IDisposable
+@using MihuBot.ContractRegistry
+@using MihuBot.ContractRegistry.Extraction
+@inject ContractRegistryService Registry
+@inject NavigationManager Navigation
+@inject IHttpContextAccessor HttpContextAccessor
+@rendermode InteractiveServer
+
+<PageTitle>Czech Contract Registry</PageTitle>
+
+<div class="cr-container">
+    <div class="cr-header">
+        <div>
+            <h1 class="mb-1">Czech Contract Registry</h1>
+            @if (_status is not null && _canManage)
+            {
+                <div class="cr-status-strip text-muted">
+                    <span>@_status.TotalRecords.ToString("N0") records</span>
+                    <span>@_status.CurrentMonths/@_status.TotalMonths months current</span>
+                    @if (_status.DeletedUpstreamRecords > 0)
+                    {
+                        <span>@_status.DeletedUpstreamRecords.ToString("N0") deleted upstream</span>
+                    }
+                    <span>@_status.ArchivedAttachmentCount.ToString("N0") local files (@FormatBytes(_status.ArchivedAttachmentBytes))</span>
+                    @if (_status.SemanticAvailable)
+                    {
+                        <span>@_status.EmbeddedRecords.ToString("N0") vectors</span>
+                    }
+                    @if (!string.IsNullOrEmpty(_status.LastIndexFetchedUtc))
+                    {
+                        <span>Index @_status.LastIndexFetchedUtc UTC</span>
+                    }
+                </div>
+            }
+        </div>
+        <div class="btn-group" role="group" aria-label="Registry sections">
+            <a class="btn @(_activeTab == "search" ? "btn-primary" : "btn-outline-secondary")" href="@BuildUrl(null, _applied)">Search</a>
+            <a class="btn @(_activeTab == "rules" ? "btn-primary" : "btn-outline-secondary")" href="@BuildUrl(null, _applied, rulesTab: true)">Retention &amp; Sync (@_rules.Count)</a>
+        </div>
+    </div>
+
+    @if (!string.IsNullOrEmpty(_errorMessage))
+    {
+        <div class="alert alert-danger alert-dismissible fade show" role="alert">
+            @_errorMessage
+            <button type="button" class="btn-close" aria-label="Close" @onclick="() => _errorMessage = null"></button>
+        </div>
+    }
+
+    @if (!string.IsNullOrEmpty(_noticeMessage))
+    {
+        <div class="alert alert-info alert-dismissible fade show" role="alert">
+            @_noticeMessage
+            <button type="button" class="btn-close" aria-label="Close" @onclick="() => _noticeMessage = null"></button>
+        </div>
+    }
+
+    @if (_activeTab == "search")
+    {
+        @if (_selectedDetail is not null)
+        {
+            <div class="cr-detail-panel card bg-dark border-secondary mb-3">
+                <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+                    <div class="d-flex align-items-center gap-2">
+                        <a class="btn btn-sm btn-outline-light" href="@BuildUrl(null, _applied)">← Back to results</a>
+                        <h2 class="h5 mb-0">@(_selectedDetail.Summary.Subject ?? "(No subject)")</h2>
+                    </div>
+                    <div class="d-flex flex-wrap gap-2">
+                        @if (_selectedDetail.Summary.DeletedUpstreamAt is not null)
+                        {
+                            <span class="badge bg-warning text-dark">Deleted upstream @_selectedDetail.Summary.DeletedUpstreamAt.Value.ToString("yyyy-MM-dd")</span>
+                        }
+                        @if (!string.IsNullOrEmpty(_selectedDetail.Summary.ContractId))
+                        {
+                            <a class="btn btn-sm btn-outline-info" href="@SearchUrlWith(r => r.ContractId = _selectedDetail.Summary.ContractId)">All versions (@_selectedDetail.AllVersions.Count)</a>
+                        }
+                        <a class="btn btn-sm btn-outline-secondary" href="@($"data:application/json;charset=utf-8,{Uri.EscapeDataString(_selectedDetail.RawMetadataJson)}")" download="@($"contract-{_selectedDetail.Summary.Id}.json")">Download JSON</a>
+                    </div>
+                </div>
+                <div class="card-body">
+                    <div class="row g-3 mb-4">
+                        <div class="col-md-6">
+                            <h3 class="h6 text-uppercase text-muted">Overview</h3>
+                            <dl class="cr-dl">
+                                <dt>Contract ID</dt><dd>@(_selectedDetail.Summary.ContractId ?? "—")</dd>
+                                <dt>Version ID</dt><dd>@(_selectedDetail.Summary.VersionId ?? "—")</dd>
+                                <dt>Published</dt><dd>@(_selectedDetail.Summary.Published ?? "—")</dd>
+                                <dt>Signed</dt><dd>@(_selectedDetail.Summary.Signed ?? "—")</dd>
+                                <dt>Status</dt><dd>@FormatVersionStatus(_selectedDetail.Summary.Active)</dd>
+                                @if (!string.IsNullOrWhiteSpace(_selectedDetail.Summary.Reference))
+                                {
+                                    <dt>Reference</dt><dd>@_selectedDetail.Summary.Reference</dd>
+                                }
+                                @if (_selectedDetail.Summary.ValueWithVatCzk.HasValue)
+                                {
+                                    <dt>Value (incl. VAT)</dt><dd>@_selectedDetail.Summary.ValueWithVatCzk.Value.ToString("N2", CultureInfo.InvariantCulture) CZK</dd>
+                                }
+                                @if (_selectedDetail.Summary.ValueWithoutVatCzk.HasValue)
+                                {
+                                    <dt>Value (excl. VAT)</dt><dd>@_selectedDetail.Summary.ValueWithoutVatCzk.Value.ToString("N2", CultureInfo.InvariantCulture) CZK</dd>
+                                }
+                                @if (!string.IsNullOrWhiteSpace(_selectedDetail.Summary.ForeignCurrency) && _selectedDetail.Summary.ForeignCurrencyValue.HasValue)
+                                {
+                                    <dt>Foreign value</dt><dd>@_selectedDetail.Summary.ForeignCurrencyValue.Value.ToString("N2", CultureInfo.InvariantCulture) @_selectedDetail.Summary.ForeignCurrency</dd>
+                                }
+                                @if (!string.IsNullOrWhiteSpace(_selectedDetail.ApprovedBy))
+                                {
+                                    <dt>Approved by</dt><dd>@_selectedDetail.ApprovedBy</dd>
+                                }
+                                @if (!string.IsNullOrWhiteSpace(_selectedDetail.Note))
+                                {
+                                    <dt>Note</dt><dd>@_selectedDetail.Note</dd>
+                                }
+                                @if (_selectedDetail.Summary.MatchedRules.Length > 0)
+                                {
+                                    <dt>Matched subsets</dt>
+                                    <dd>
+                                        @foreach (string ruleName in _selectedDetail.Summary.MatchedRules)
+                                        {
+                                            <span class="badge bg-primary me-1">@ruleName</span>
+                                        }
+                                    </dd>
+                                }
+                            </dl>
+                        </div>
+
+                        <div class="col-md-6">
+                            <h3 class="h6 text-uppercase text-muted">Publisher</h3>
+                            @if (_selectedDetail.PublisherDetail is { } pub)
+                            {
+                                <dl class="cr-dl">
+                                    <dt>Name</dt><dd>@(pub.Name ?? "—")</dd>
+                                    @if (!string.IsNullOrWhiteSpace(pub.Ico))
+                                    {
+                                        <dt>IČO</dt>
+                                        <dd>
+                                            <a href="@SearchUrlWith(r => r.PublisherIco = pub.Ico)">@pub.Ico</a>
+                                        </dd>
+                                    }
+                                    @if (!string.IsNullOrWhiteSpace(pub.DataBox))
+                                    {
+                                        <dt>Data mailbox</dt><dd>@pub.DataBox</dd>
+                                    }
+                                    @if (!string.IsNullOrWhiteSpace(pub.Address))
+                                    {
+                                        <dt>Address</dt><dd>@pub.Address</dd>
+                                    }
+                                    @if (!string.IsNullOrWhiteSpace(pub.Department))
+                                    {
+                                        <dt>Department</dt><dd>@pub.Department</dd>
+                                    }
+                                </dl>
+                            }
+
+                            @if (_selectedDetail.Parties.Count > 0)
+                            {
+                                <h3 class="h6 text-uppercase text-muted mt-3">Counterparties (@_selectedDetail.Parties.Count)</h3>
+                                @foreach (ContractParty party in _selectedDetail.Parties)
+                                {
+                                    <div class="border border-secondary rounded p-2 mb-2">
+                                        <div><strong>@(party.Name ?? "(Unnamed)")</strong></div>
+                                        <div class="small text-muted">
+                                            @if (!string.IsNullOrWhiteSpace(party.Ico))
+                                            {
+                                                <span>IČO: <a href="@SearchUrlWith(r => r.PartyIco = party.Ico)">@party.Ico</a></span>
+                                            }
+                                            @if (!string.IsNullOrWhiteSpace(party.DataBox))
+                                            {
+                                                <span class="ms-2">DS: @party.DataBox</span>
+                                            }
+                                            @if (!string.IsNullOrWhiteSpace(party.Address))
+                                            {
+                                                <div class="mt-1">@party.Address</div>
+                                            }
+                                        </div>
+                                    </div>
+                                }
+                            }
+                        </div>
+                    </div>
+
+                    <div class="mb-4">
+                        <h3 class="h6 text-uppercase text-muted">Attachments</h3>
+                        @if (_selectedDetail.Attachments.Count == 0)
+                        {
+                            <p class="text-muted mb-0">No attachments recorded in metadata.</p>
+                        }
+                        else
+                        {
+                            <div class="table-responsive">
+                                <table class="table table-dark table-sm align-middle mb-0">
+                                    <thead>
+                                        <tr>
+                                            <th scope="col">File</th>
+                                            <th scope="col">Checksum</th>
+                                            <th scope="col">Local Archive Status</th>
+                                            <th scope="col">Actions</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        @foreach (ContractAttachmentInfo att in _selectedDetail.Attachments)
+                                        {
+                                            <tr @key="att.Index">
+                                                <td>@att.FileName</td>
+                                                <td class="small text-muted font-monospace">
+                                                    @if (!string.IsNullOrWhiteSpace(att.HashValue))
+                                                    {
+                                                        <span>@(att.HashAlgorithm ?? "hash"): @att.HashValue</span>
+                                                    }
+                                                    else
+                                                    {
+                                                        <span>—</span>
+                                                    }
+                                                </td>
+                                                <td>
+                                                    @if (att.LocalStatus == LocalAttachmentStatus.Downloaded)
+                                                    {
+                                                        <span class="badge bg-success">Archived locally (@FormatBytes(att.LocalSizeBytes ?? 0))</span>
+                                                    }
+                                                    else if (att.LocalStatus == LocalAttachmentStatus.SkippedTooLarge)
+                                                    {
+                                                        <span class="badge bg-warning text-dark">Skipped (too large)</span>
+                                                    }
+                                                    else if (att.LocalStatus == LocalAttachmentStatus.MissingUpstream)
+                                                    {
+                                                        <span class="badge bg-danger">Missing upstream</span>
+                                                    }
+                                                    else if (att.LocalStatus == LocalAttachmentStatus.Failed)
+                                                    {
+                                                        <span class="badge bg-danger" title="@att.LastError">Failed (will retry)</span>
+                                                    }
+                                                    else if (att.LocalStatus == LocalAttachmentStatus.FailedPermanently)
+                                                    {
+                                                        <span class="badge bg-danger" title="@att.LastError">Failed</span>
+                                                    }
+                                                    else
+                                                    {
+                                                        <span class="badge bg-secondary">Not archived locally</span>
+                                                    }
+                                                </td>
+                                                <td>
+                                                    @if (att.LocalStatus == LocalAttachmentStatus.Downloaded && !string.IsNullOrEmpty(att.LocalUrl))
+                                                    {
+                                                        <a class="btn btn-sm btn-outline-info me-1" href="@att.LocalUrl" target="_blank">View local</a>
+                                                        <a class="btn btn-sm btn-outline-secondary me-1" href="@att.LocalUrl" download="@att.FileName">Download</a>
+                                                        @if (_canManage)
+                                                        {
+                                                            <button type="button" class="btn btn-sm btn-outline-warning" disabled="@(_comparingIndex == att.Index)" @onclick="() => CompareExtractorsAsync(_selectedDetail.Summary.Id, att.Index)">
+                                                                @(_comparingIndex == att.Index ? "Extracting..." : "Test extractors")
+                                                            </button>
+                                                        }
+                                                    }
+                                                    else if (_canManage)
+                                                    {
+                                                        <button type="button" class="btn btn-sm btn-outline-primary" disabled="@(_archivingIndex == att.Index)" @onclick="() => ArchiveAttachmentAsync(_selectedDetail.Summary.Id, att.Index)">
+                                                            @(_archivingIndex == att.Index ? "Archiving..." : "Archive locally")
+                                                        </button>
+                                                    }
+                                                </td>
+                                            </tr>
+                                        }
+                                    </tbody>
+                                </table>
+                            </div>
+
+                            @if (_extractorComparison is { Count: > 0 })
+                            {
+                                <div class="mt-3 p-2 border border-secondary rounded">
+                                    <div class="d-flex justify-content-between align-items-center mb-2">
+                                        <strong class="small text-uppercase text-muted">Attachment Text Extraction Prototype Comparison</strong>
+                                        <button type="button" class="btn btn-sm btn-outline-secondary" @onclick="() => _extractorComparison = null">Close</button>
+                                    </div>
+                                    <div class="table-responsive">
+                                        <table class="table table-dark table-sm align-middle mb-0">
+                                            <thead>
+                                                <tr>
+                                                    <th scope="col">Extractor</th>
+                                                    <th scope="col">Status</th>
+                                                    <th scope="col" class="text-end">Time</th>
+                                                    <th scope="col" class="text-end">Chars</th>
+                                                    <th scope="col">Preview / Notes</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                @foreach (AttachmentExtractionResult res in _extractorComparison)
+                                                {
+                                                    <tr>
+                                                        <td>@res.ExtractorName</td>
+                                                        <td>
+                                                            @if (!res.Available)
+                                                            {
+                                                                <span class="badge bg-secondary">Not configured</span>
+                                                            }
+                                                            else if (res.Success && res.NeedsOcrFallback)
+                                                            {
+                                                                <span class="badge bg-warning text-dark">Low text (OCR needed)</span>
+                                                            }
+                                                            else if (res.Success)
+                                                            {
+                                                                <span class="badge bg-success">OK (@res.PageCount p)</span>
+                                                            }
+                                                            else
+                                                            {
+                                                                <span class="badge bg-danger">Error</span>
+                                                            }
+                                                        </td>
+                                                        <td class="text-end text-nowrap">@(res.Available ? $"{res.ElapsedMs} ms" : "—")</td>
+                                                        <td class="text-end text-nowrap">@(res.Success ? res.Text.Length.ToString("N0") : "—")</td>
+                                                        <td class="small text-muted" style="max-width: 480px; overflow-wrap: anywhere;">
+                                                            @if (!string.IsNullOrEmpty(res.Error))
+                                                            {
+                                                                <span>@res.Error</span>
+                                                            }
+                                                            else
+                                                            {
+                                                                <span>@res.Preview</span>
+                                                            }
+                                                        </td>
+                                                    </tr>
+                                                }
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                            }
+                        }
+                    </div>
+
+                    @if (_selectedDetail.AllVersions.Count > 1)
+                    {
+                        <div class="mb-4">
+                            <h3 class="h6 text-uppercase text-muted">Version History (@_selectedDetail.AllVersions.Count)</h3>
+                            <div class="table-responsive">
+                                <table class="table table-dark table-sm align-middle mb-0">
+                                    <thead>
+                                        <tr>
+                                            <th scope="col">Version ID</th>
+                                            <th scope="col">Published</th>
+                                            <th scope="col">Status</th>
+                                            <th scope="col">Subject</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        @foreach (ContractSummary v in _selectedDetail.AllVersions)
+                                        {
+                                            <tr @key="v.Id" class="@(v.Id == _selectedDetail.Summary.Id ? "table-active" : "")">
+                                                <td>
+                                                    <a href="@BuildUrl(v.Id, _applied)">@(v.VersionId ?? v.Id.ToString())</a>
+                                                </td>
+                                                <td>@(v.Published ?? "—")</td>
+                                                <td>
+                                                    @FormatVersionStatus(v.Active)
+                                                    @if (v.DeletedUpstreamAt is not null)
+                                                    {
+                                                        <span class="badge bg-warning text-dark ms-1">Deleted upstream</span>
+                                                    }
+                                                </td>
+                                                <td>@(v.Subject ?? "(No subject)")</td>
+                                            </tr>
+                                        }
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    }
+                </div>
+            </div>
+        }
+        else
+        {
+            <div class="card bg-dark border-secondary mb-3">
+                <div class="card-body">
+                    <div class="row g-2 align-items-end">
+                        <div class="col-md-6">
+                            <label class="form-label small text-muted mb-1" for="cr-query">Search query (accent-insensitive)</label>
+                            <input id="cr-query" type="search" class="form-control bg-dark text-light border-secondary" @bind="_request.Query" @bind:event="oninput" @onkeydown="OnSearchKeyDownAsync" placeholder="Subject, publisher, counterparty, reference, attachment filename..." />
+                        </div>
+                        <div class="col-md-3">
+                            <label class="form-label small text-muted mb-1" for="cr-mode">Search mode</label>
+                            <select id="cr-mode" class="form-select bg-dark text-light border-secondary" @bind="_request.SearchMode">
+                                <option value="@ContractSearchMode.Fts">Keyword (FTS)</option>
+                                <option value="@ContractSearchMode.Hybrid" disabled="@(!Registry.SemanticAvailable)">Hybrid (FTS + Embeddings)</option>
+                                <option value="@ContractSearchMode.Semantic" disabled="@(!Registry.SemanticAvailable)">Semantic (Embeddings)</option>
+                            </select>
+                        </div>
+                        <div class="col-md-3 d-flex gap-2">
+                            <button type="button" class="btn btn-primary flex-grow-1" disabled="@_isLoading" @onclick="SearchFromFormAsync">
+                                @(_isLoading ? "Searching..." : "Search")
+                            </button>
+                            <button type="button" class="btn btn-outline-secondary" @onclick="() => _showAdvancedFilters = !_showAdvancedFilters">
+                                @(_showAdvancedFilters ? "Hide filters" : "Filters")
+                            </button>
+                            <button type="button" class="btn btn-outline-secondary" @onclick="ClearFiltersAsync">Clear</button>
+                        </div>
+                    </div>
+
+                    @if (_rules.Count > 0)
+                    {
+                        <div class="d-flex flex-wrap align-items-center gap-1 mt-2">
+                            <span class="small text-muted me-1">Subset:</span>
+                            <button type="button" class="btn btn-sm @(string.IsNullOrEmpty(_applied.RuleId) ? "btn-info" : "btn-outline-secondary")" @onclick="() => SelectRuleFilterAsync(null)">All contracts</button>
+                            @foreach (RetentionRule rule in _rules)
+                            {
+                                <button type="button" @key="rule.Id" class="btn btn-sm @(_applied.RuleId == rule.Id ? "btn-info" : "btn-outline-secondary")" @onclick="() => SelectRuleFilterAsync(rule.Id)">@rule.Name</button>
+                            }
+                        </div>
+                    }
+
+                    @if (_showAdvancedFilters)
+                    {
+                        <div class="row g-2 mt-2 pt-2 border-top border-secondary">
+                            <div class="col-md-3">
+                                <label class="form-label small text-muted mb-1">Publisher name</label>
+                                <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_request.Publisher" placeholder="e.g. Policie" />
+                            </div>
+                            <div class="col-md-2">
+                                <label class="form-label small text-muted mb-1">Publisher IČO</label>
+                                <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_request.PublisherIco" maxlength="8" placeholder="8 digits" />
+                            </div>
+                            <div class="col-md-3">
+                                <label class="form-label small text-muted mb-1">Counterparty name</label>
+                                <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_request.Party" />
+                            </div>
+                            <div class="col-md-2">
+                                <label class="form-label small text-muted mb-1">Counterparty IČO</label>
+                                <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_request.PartyIco" maxlength="8" placeholder="8 digits" />
+                            </div>
+                            <div class="col-md-2">
+                                <label class="form-label small text-muted mb-1">Sort by</label>
+                                <select class="form-select form-select-sm bg-dark text-light border-secondary" @bind="_request.SortBy">
+                                    <option value="@ContractSortOrder.Newest">Newest first</option>
+                                    <option value="@ContractSortOrder.Relevance">Relevance</option>
+                                    <option value="@ContractSortOrder.HighestValue">Highest value</option>
+                                    <option value="@ContractSortOrder.Oldest">Oldest first</option>
+                                </select>
+                            </div>
+                            <div class="col-md-2">
+                                <label class="form-label small text-muted mb-1">Published from</label>
+                                <input type="date" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_request.PublishedFrom" />
+                            </div>
+                            <div class="col-md-2">
+                                <label class="form-label small text-muted mb-1">Published to</label>
+                                <input type="date" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_request.PublishedTo" />
+                            </div>
+                            <div class="col-md-2">
+                                <label class="form-label small text-muted mb-1">Min value (CZK)</label>
+                                <input type="number" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_request.MinValueCzk" />
+                            </div>
+                            <div class="col-md-2">
+                                <label class="form-label small text-muted mb-1">Max value (CZK)</label>
+                                <input type="number" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_request.MaxValueCzk" />
+                            </div>
+                            <div class="col-md-2">
+                                <label class="form-label small text-muted mb-1">Contract ID</label>
+                                <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_request.ContractId" />
+                            </div>
+                            <div class="col-md-2">
+                                <label class="form-label small text-muted mb-1">Version ID</label>
+                                <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_request.VersionId" />
+                            </div>
+                            <div class="col-md-3">
+                                <label class="form-label small text-muted mb-1">Reference</label>
+                                <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_request.Reference" />
+                            </div>
+                            <div class="col-md-3">
+                                <label class="form-label small text-muted mb-1">Version status</label>
+                                <select class="form-select form-select-sm bg-dark text-light border-secondary" @bind="_request.VersionFilter">
+                                    <option value="@ContractVersionFilter.Any">Any</option>
+                                    <option value="@ContractVersionFilter.Current">Current</option>
+                                    <option value="@ContractVersionFilter.Historical">Historical</option>
+                                    <option value="@ContractVersionFilter.Unknown">Unspecified</option>
+                                </select>
+                            </div>
+                            <div class="col-md-3">
+                                <label class="form-label small text-muted mb-1">Upstream status</label>
+                                <select class="form-select form-select-sm bg-dark text-light border-secondary" @bind="_request.UpstreamFilter">
+                                    <option value="@ContractUpstreamFilter.Any">Any</option>
+                                    <option value="@ContractUpstreamFilter.Present">Present upstream</option>
+                                    <option value="@ContractUpstreamFilter.DeletedUpstream">Deleted upstream (preserved)</option>
+                                </select>
+                            </div>
+                            <div class="col-md-3">
+                                <label class="form-label small text-muted mb-1">Attachments</label>
+                                <select class="form-select form-select-sm bg-dark text-light border-secondary" @bind="_request.AttachmentFilter">
+                                    <option value="@ContractAttachmentFilter.Any">Any</option>
+                                    <option value="@ContractAttachmentFilter.HasAny">Has attachments</option>
+                                    <option value="@ContractAttachmentFilter.ArchivedLocally">Archived locally</option>
+                                    <option value="@ContractAttachmentFilter.None">No attachments</option>
+                                </select>
+                            </div>
+                        </div>
+                    }
+                </div>
+            </div>
+
+            @if (_response is not null)
+            {
+                <div class="d-flex justify-content-between align-items-center mb-2 small text-muted">
+                    <span>
+                        Showing @_response.Entries.Count results (page @_applied.Page) in @_response.ElapsedMs ms via @_response.SearchModeUsed
+                    </span>
+                    <div class="btn-group btn-group-sm">
+                        <button type="button" class="btn btn-outline-secondary" disabled="@(_applied.Page <= 1 || _isLoading)" @onclick="() => GoToPage(_applied.Page - 1)">← Previous</button>
+                        <button type="button" class="btn btn-outline-secondary" disabled="@(!_response.HasMore || _isLoading)" @onclick="() => GoToPage(_applied.Page + 1)">Next →</button>
+                    </div>
+                </div>
+
+                @if (_response.Entries.Count == 0)
+                {
+                    <div class="alert alert-secondary">No matching contracts found in the local mirror.</div>
+                }
+                else
+                {
+                    <div class="table-responsive">
+                        <table class="table table-dark table-hover align-middle">
+                            <thead>
+                                <tr>
+                                    <th scope="col">Subject</th>
+                                    <th scope="col">Publisher</th>
+                                    <th scope="col" class="text-end">Value (CZK)</th>
+                                    <th scope="col">Published</th>
+                                    <th scope="col">Status</th>
+                                    <th scope="col">Files</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (ContractSummary entry in _response.Entries)
+                                {
+                                    <tr @key="entry.Id">
+                                        <td>
+                                            <a class="text-decoration-none cr-subject-link" href="@BuildUrl(entry.Id, _applied)">@(entry.Subject ?? "(No subject)")</a>
+                                            <div class="small text-muted">
+                                                @if (!string.IsNullOrWhiteSpace(entry.Reference))
+                                                {
+                                                    <span class="me-2">@entry.Reference</span>
+                                                }
+                                                @if (!string.IsNullOrWhiteSpace(entry.VersionId))
+                                                {
+                                                    <span>v@(entry.VersionId)</span>
+                                                }
+                                                @foreach (string matchedRule in entry.MatchedRules)
+                                                {
+                                                    <span class="badge bg-primary ms-1">@matchedRule</span>
+                                                }
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div>@(entry.Publisher ?? "—")</div>
+                                            @if (!string.IsNullOrWhiteSpace(entry.PublisherIco))
+                                            {
+                                                <div class="small text-muted">IČO @entry.PublisherIco</div>
+                                            }
+                                        </td>
+                                        <td class="text-end text-nowrap">
+                                            @{
+                                                decimal? val = entry.ValueWithVatCzk ?? entry.ValueWithoutVatCzk;
+                                            }
+                                            @(val.HasValue ? val.Value.ToString("N0", CultureInfo.InvariantCulture) : "—")
+                                        </td>
+                                        <td class="text-nowrap">@(entry.Published is { Length: >= 10 } p ? p[..10] : entry.Published ?? "—")</td>
+                                        <td class="text-nowrap">
+                                            @if (entry.DeletedUpstreamAt is not null)
+                                            {
+                                                <span class="badge bg-warning text-dark">Deleted upstream</span>
+                                            }
+                                            else if (entry.Active == true)
+                                            {
+                                                <span class="badge bg-success">Current</span>
+                                            }
+                                            else if (entry.Active == false)
+                                            {
+                                                <span class="badge bg-secondary">Historical</span>
+                                            }
+                                            else
+                                            {
+                                                <span class="badge bg-secondary">Unspecified</span>
+                                            }
+                                        </td>
+                                        <td class="text-nowrap">
+                                            @if (entry.AttachmentCount == 0)
+                                            {
+                                                <span class="text-muted">0</span>
+                                            }
+                                            else if (entry.LocalAttachmentCount > 0)
+                                            {
+                                                <span class="badge bg-success">@entry.LocalAttachmentCount / @entry.AttachmentCount local</span>
+                                            }
+                                            else
+                                            {
+                                                <span class="badge bg-secondary">0 / @entry.AttachmentCount</span>
+                                            }
+                                        </td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </div>
+                }
+            }
+        }
+    }
+    else
+    {
+        <div class="row g-3">
+            <div class="col-lg-5">
+                <div class="card bg-dark border-secondary mb-3">
+                    <div class="card-header">Sync &amp; Local Storage Status</div>
+                    <div class="card-body">
+                        @if (_status is not null)
+                        {
+                            <dl class="cr-dl mb-3">
+                                <dt>Metadata sync</dt>
+                                <dd>
+                                    @if (_status.IsMetadataSyncRunning)
+                                    {
+                                        <span class="badge bg-primary">Running</span> <span class="small">@_status.MetadataSyncProgress</span>
+                                    }
+                                    else
+                                    {
+                                        <span>Idle</span>
+                                        @if (!string.IsNullOrEmpty(_status.MetadataSyncProgress))
+                                        {
+                                            <div class="small text-muted">@_status.MetadataSyncProgress</div>
+                                        }
+                                    }
+                                    @if (!string.IsNullOrEmpty(_status.LastMetadataSyncError))
+                                    {
+                                        <div class="small text-danger">@_status.LastMetadataSyncError</div>
+                                    }
+                                </dd>
+                                <dt>Attachment sync</dt>
+                                <dd>
+                                    @if (_status.IsAttachmentSyncRunning)
+                                    {
+                                        <span class="badge bg-primary">Running</span> <span class="small">@_status.AttachmentSyncProgress</span>
+                                    }
+                                    else
+                                    {
+                                        <span>Idle</span>
+                                        @if (!string.IsNullOrEmpty(_status.AttachmentSyncProgress))
+                                        {
+                                            <div class="small text-muted">@_status.AttachmentSyncProgress</div>
+                                        }
+                                    }
+                                    @if (!string.IsNullOrEmpty(_status.LastAttachmentSyncError))
+                                    {
+                                        <div class="small text-danger">@_status.LastAttachmentSyncError</div>
+                                    }
+                                </dd>
+                                <dt>Local archive</dt><dd>@_status.ArchivedAttachmentCount.ToString("N0") deduplicated blobs (@FormatBytes(_status.ArchivedAttachmentBytes))</dd>
+                            </dl>
+                        }
+
+                        @if (_canManage)
+                        {
+                            <div class="d-flex flex-wrap gap-2">
+                                <button type="button" class="btn btn-sm btn-primary" disabled="@(_status?.IsMetadataSyncRunning == true)" @onclick="TriggerMetadataSyncAsync">Sync metadata now</button>
+                                <button type="button" class="btn btn-sm btn-outline-primary" disabled="@(_status?.IsAttachmentSyncRunning == true)" @onclick="TriggerAttachmentSyncAsync">Sync subset attachments</button>
+                                <button type="button" class="btn btn-sm btn-outline-warning" @onclick="PruneAttachmentsAsync">Prune unmatched files</button>
+                                <button type="button" class="btn btn-sm btn-outline-secondary" @onclick="RefreshStatusAsync">Refresh status</button>
+                            </div>
+                        }
+                    </div>
+                </div>
+
+                @if (_canManage)
+                {
+                    <div class="card bg-dark border-secondary">
+                        <div class="card-header">Quick Presets (Czech Law Enforcement &amp; Justice)</div>
+                        <div class="card-body">
+                            <p class="small text-muted">Add a preset subset rule to retain attachments and/or embeddings locally for these institutions.</p>
+                            <div class="d-flex flex-wrap gap-2">
+                                @foreach (RetentionRule preset in RetentionRuleMatcher.GetBuiltInPresets())
+                                {
+                                    <button type="button" @key="preset.Id" class="btn btn-sm btn-outline-info" @onclick="() => AddPresetAsync(preset.Id)">+ @preset.Name</button>
+                                }
+                            </div>
+                        </div>
+                    </div>
+                }
+            </div>
+
+            <div class="col-lg-7">
+                <div class="card bg-dark border-secondary mb-3">
+                    <div class="card-header">Configured Retention Rules (@_rules.Count)</div>
+                    <div class="card-body">
+                        @if (_rules.Count == 0)
+                        {
+                            <p class="text-muted mb-0">No retention rules configured yet. Add a preset or create a custom rule below to selectively download attachments and generate embeddings.</p>
+                        }
+                        else
+                        {
+                            <div class="table-responsive">
+                                <table class="table table-dark table-sm align-middle mb-0">
+                                    <thead>
+                                        <tr>
+                                            <th scope="col">Name</th>
+                                            <th scope="col">Criteria</th>
+                                            <th scope="col">Actions</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        @foreach (RetentionRule rule in _rules)
+                                        {
+                                            <tr @key="rule.Id">
+                                                <td>
+                                                    <strong>@rule.Name</strong>
+                                                    <div>
+                                                        <span class="badge @(rule.Enabled ? "bg-success" : "bg-secondary")">@(rule.Enabled ? "Enabled" : "Disabled")</span>
+                                                        @if (rule.DownloadAttachments)
+                                                        {
+                                                            <span class="badge bg-info text-dark ms-1">Files</span>
+                                                        }
+                                                        @if (rule.SyncEmbeddings)
+                                                        {
+                                                            <span class="badge bg-primary ms-1">Embeddings</span>
+                                                        }
+                                                    </div>
+                                                </td>
+                                                <td class="small text-muted">
+                                                    @if (rule.PublisherIcos.Length > 0)
+                                                    {
+                                                        <div>Pub IČO: @string.Join(", ", rule.PublisherIcos.Take(4))@(rule.PublisherIcos.Length > 4 ? $" (+{rule.PublisherIcos.Length - 4})" : "")</div>
+                                                    }
+                                                    @if (rule.PublisherNameContains.Length > 0)
+                                                    {
+                                                        <div>Publisher: @string.Join(", ", rule.PublisherNameContains)</div>
+                                                    }
+                                                    @if (rule.PartyIcos.Length > 0)
+                                                    {
+                                                        <div>Party IČO: @string.Join(", ", rule.PartyIcos)</div>
+                                                    }
+                                                    @if (rule.PartyNameContains.Length > 0)
+                                                    {
+                                                        <div>Party: @string.Join(", ", rule.PartyNameContains)</div>
+                                                    }
+                                                    @if (rule.SubjectContains.Length > 0)
+                                                    {
+                                                        <div>Subject: @string.Join(", ", rule.SubjectContains)</div>
+                                                    }
+                                                    @if (rule.MinValueCzk.HasValue)
+                                                    {
+                                                        <div>Min value: @rule.MinValueCzk.Value.ToString("N0") CZK</div>
+                                                    }
+                                                    @if (rule.PublishedAfter.HasValue)
+                                                    {
+                                                        <div>After: @rule.PublishedAfter.Value.ToString("yyyy-MM-dd")</div>
+                                                    }
+                                                </td>
+                                                <td class="text-nowrap">
+                                                    @if (_canManage)
+                                                    {
+                                                        <button type="button" class="btn btn-sm btn-outline-secondary me-1" @onclick="() => ToggleRuleAsync(rule)">@(rule.Enabled ? "Disable" : "Enable")</button>
+                                                        <button type="button" class="btn btn-sm btn-outline-danger" @onclick="() => DeleteRuleAsync(rule.Id)">Delete</button>
+                                                    }
+                                                </td>
+                                            </tr>
+                                        }
+                                    </tbody>
+                                </table>
+                            </div>
+                        }
+                    </div>
+                </div>
+
+                @if (_canManage)
+                {
+                    <div class="card bg-dark border-secondary">
+                        <div class="card-header">Create Retention Rule</div>
+                        <div class="card-body">
+                            <div class="row g-2">
+                                <div class="col-md-6">
+                                    <label class="form-label small text-muted mb-1">Rule name</label>
+                                    <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_newRuleName" placeholder="e.g. Municipal Police" />
+                                </div>
+                                <div class="col-md-6">
+                                    <label class="form-label small text-muted mb-1">Publisher IČOs (comma-separated)</label>
+                                    <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_newRulePubIcos" placeholder="00007064, 00212423" />
+                                </div>
+                                <div class="col-md-6">
+                                    <label class="form-label small text-muted mb-1">Publisher keywords (comma-separated)</label>
+                                    <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_newRulePubKeywords" placeholder="policie, vezenska sluzba" />
+                                </div>
+                                <div class="col-md-6">
+                                    <label class="form-label small text-muted mb-1">Subject keywords (comma-separated)</label>
+                                    <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_newRuleSubjectKeywords" placeholder="zbrane, odposlech" />
+                                </div>
+                                <div class="col-md-4">
+                                    <label class="form-label small text-muted mb-1">Min value (CZK)</label>
+                                    <input type="number" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_newRuleMinValue" />
+                                </div>
+                                <div class="col-md-4">
+                                    <label class="form-label small text-muted mb-1">Published after</label>
+                                    <input type="date" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_newRulePublishedAfter" />
+                                </div>
+                                <div class="col-md-4">
+                                    <label class="form-label small text-muted mb-1">Max file size (MB)</label>
+                                    <input type="number" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_newRuleMaxSizeMb" />
+                                </div>
+                                <div class="col-12 d-flex align-items-center gap-3 mt-2">
+                                    <div class="form-check">
+                                        <input id="cr-rule-dl" type="checkbox" class="form-check-input" @bind="_newRuleDownloadAttachments" />
+                                        <label class="form-check-label small" for="cr-rule-dl">Download attachments locally</label>
+                                    </div>
+                                    <div class="form-check">
+                                        <input id="cr-rule-emb" type="checkbox" class="form-check-input" @bind="_newRuleSyncEmbeddings" />
+                                        <label class="form-check-label small" for="cr-rule-emb">Generate semantic embeddings</label>
+                                    </div>
+                                    <button type="button" class="btn btn-sm btn-primary ms-auto" @onclick="CreateRuleAsync">Save rule</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                }
+            </div>
+        </div>
+    }
+</div>
+
+@code
+{
+    [CascadingParameter]
+    private Task<AuthenticationState> AuthenticationState { get; set; }
+
+    private const string BasePath = "contracts";
+
+    [Parameter]
+    public long? ContractRowId { get; set; }
+
+    // _applied mirrors the URL; _request is the editable form draft that becomes the URL on search.
+    private ContractSearchRequest _applied = new();
+    private ContractSearchRequest _request = new();
+    private string _appliedSearchKey;
+    private bool _forceSearch;
+    private ContractRegistryStatus _status;
+    private ContractSearchResponse _response;
+    private ContractDetail _selectedDetail;
+    private IReadOnlyList<RetentionRule> _rules = [];
+
+    private string _activeTab = "search";
+    private bool _showAdvancedFilters;
+    private bool _isLoading;
+    private bool _canManage;
+    private int? _archivingIndex;
+    private int? _comparingIndex;
+    private IReadOnlyList<AttachmentExtractionResult> _extractorComparison;
+    private string _errorMessage;
+    private string _noticeMessage;
+
+    // New rule form fields
+    private string _newRuleName = string.Empty;
+    private string _newRulePubIcos = string.Empty;
+    private string _newRulePubKeywords = string.Empty;
+    private string _newRuleSubjectKeywords = string.Empty;
+    private decimal? _newRuleMinValue;
+    private DateOnly? _newRulePublishedAfter;
+    private int _newRuleMaxSizeMb = 50;
+    private bool _newRuleDownloadAttachments = true;
+    private bool _newRuleSyncEmbeddings = true;
+
+    protected override async Task OnInitializedAsync()
+    {
+        AuthenticationState auth = AuthenticationState is not null ? await AuthenticationState : null;
+        // Local F5 convenience (off-Linux only): require the connection to have arrived on a loopback endpoint. The URI host and
+        // RemoteIpAddress are both client-influenced (Host / X-Forwarded-For), but a remote client can't reach a loopback local address.
+        bool isLocalLoopbackDev = !OperatingSystem.IsLinux() &&
+            HttpContextAccessor.HttpContext?.Connection.LocalIpAddress is { } localIp && IPAddress.IsLoopback(localIp);
+        _canManage = (auth?.User.IsAdmin() ?? false) || isLocalLoopbackDev;
+        _rules = Registry.GetRetentionRules();
+
+        await RefreshStatusAsync();
+
+        Navigation.LocationChanged += OnLocationChanged;
+        await ApplyUrlAsync();
+    }
+
+    public void Dispose() => Navigation.LocationChanged -= OnLocationChanged;
+
+    private void OnLocationChanged(object sender, LocationChangedEventArgs e)
+    {
+        _ = InvokeAsync(async () =>
+        {
+            await ApplyUrlAsync();
+            StateHasChanged();
+        });
+    }
+
+    private async Task ApplyUrlAsync()
+    {
+        Uri uri = Navigation.ToAbsoluteUri(Navigation.Uri);
+        string path = Navigation.ToBaseRelativePath(uri.GetLeftPart(UriPartial.Path)).TrimEnd('/');
+
+        if (!path.StartsWith(BasePath, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        long? detailId = long.TryParse(path.AsSpan(BasePath.Length).TrimStart('/'), NumberStyles.None, CultureInfo.InvariantCulture, out long id) ? id : null;
+        Dictionary<string, StringValues> query = QueryHelpers.ParseQuery(uri.Query);
+
+        _activeTab = string.Equals(GetQueryValue(query, "tab"), "rules", StringComparison.OrdinalIgnoreCase) ? "rules" : "search";
+        _applied = ParseSearchRequest(query);
+        _request = _applied.Clone();
+        _showAdvancedFilters |= HasAdvancedFilters(_applied);
+
+        if (detailId is long contractId)
+        {
+            if (_selectedDetail?.Summary.Id != contractId)
+            {
+                await LoadDetailAsync(contractId);
+            }
+
+            return;
+        }
+
+        _selectedDetail = null;
+        _extractorComparison = null;
+
+        string searchKey = BuildUrl(null, _applied);
+
+        if (_activeTab == "search" && (_forceSearch || !string.Equals(searchKey, _appliedSearchKey, StringComparison.Ordinal)))
+        {
+            _forceSearch = false;
+            _appliedSearchKey = searchKey;
+            await ExecuteSearchAsync();
+        }
+    }
+
+    private async Task RefreshStatusAsync()
+    {
+        try
+        {
+            _status = await Registry.GetStatusAsync(CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            _errorMessage = $"Failed to load registry status: {ex.Message}";
+        }
+    }
+
+    private async Task ExecuteSearchAsync()
+    {
+        _isLoading = true;
+        _errorMessage = null;
+        _noticeMessage = null;
+
+        try
+        {
+            _response = await Registry.SearchAsync(_applied.Clone(), CancellationToken.None);
+            _noticeMessage = _response.Notice;
+        }
+        catch (Exception ex)
+        {
+            _errorMessage = ex.Message;
+        }
+        finally
+        {
+            _isLoading = false;
+        }
+    }
+
+    private async Task NavigateToSearchAsync(ContractSearchRequest request)
+    {
+        string url = BuildUrl(null, request);
+        _forceSearch = true;
+
+        if (string.Equals(url, Navigation.ToBaseRelativePath(Navigation.Uri), StringComparison.Ordinal))
+        {
+            // Re-running an identical search: refresh in place instead of relying on a same-URL navigation event.
+            await ApplyUrlAsync();
+            return;
+        }
+
+        Navigation.NavigateTo(url);
+    }
+
+    private Task SearchFromFormAsync()
+    {
+        ContractSearchRequest request = _request.Clone();
+        request.Page = 1;
+        return NavigateToSearchAsync(request);
+    }
+
+    private async Task OnSearchKeyDownAsync(KeyboardEventArgs e)
+    {
+        if (string.Equals(e.Key, "Enter", StringComparison.Ordinal))
+        {
+            await SearchFromFormAsync();
+        }
+    }
+
+    private Task SelectRuleFilterAsync(string ruleId)
+    {
+        _request.RuleId = ruleId;
+        return SearchFromFormAsync();
+    }
+
+    private Task ClearFiltersAsync() => NavigateToSearchAsync(new ContractSearchRequest());
+
+    private void GoToPage(int page)
+    {
+        ContractSearchRequest request = _applied.Clone();
+        request.Page = Math.Max(1, page);
+        Navigation.NavigateTo(BuildUrl(null, request));
+    }
+
+    private string SearchUrlWith(Action<ContractSearchRequest> modify)
+    {
+        ContractSearchRequest request = _applied.Clone();
+        modify(request);
+        request.Page = 1;
+        return BuildUrl(null, request);
+    }
+
+    private static string BuildUrl(long? contractId, ContractSearchRequest request, bool rulesTab = false)
+    {
+        var query = new List<KeyValuePair<string, string>>();
+
+        void Add(string key, string value)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                query.Add(new(key, value.Trim()));
+            }
+        }
+
+        Add("q", request.Query);
+        Add("mode", request.SearchMode != ContractSearchMode.Fts ? request.SearchMode.ToString() : null);
+        Add("publisher", request.Publisher);
+        Add("publisherIco", request.PublisherIco);
+        Add("party", request.Party);
+        Add("partyIco", request.PartyIco);
+        Add("from", request.PublishedFrom?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+        Add("to", request.PublishedTo?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+        Add("minValue", request.MinValueCzk?.ToString(CultureInfo.InvariantCulture));
+        Add("maxValue", request.MaxValueCzk?.ToString(CultureInfo.InvariantCulture));
+        Add("contractId", request.ContractId);
+        Add("versionId", request.VersionId);
+        Add("reference", request.Reference);
+        Add("version", request.VersionFilter != ContractVersionFilter.Any ? request.VersionFilter.ToString() : null);
+        Add("upstream", request.UpstreamFilter != ContractUpstreamFilter.Any ? request.UpstreamFilter.ToString() : null);
+        Add("attachments", request.AttachmentFilter != ContractAttachmentFilter.Any ? request.AttachmentFilter.ToString() : null);
+        Add("rule", request.RuleId);
+        Add("sort", request.SortBy != ContractSortOrder.Newest ? request.SortBy.ToString() : null);
+        Add("page", request.Page > 1 ? request.Page.ToString(CultureInfo.InvariantCulture) : null);
+        Add("tab", rulesTab ? "rules" : null);
+
+        string path = contractId is long id ? $"{BasePath}/{id.ToString(CultureInfo.InvariantCulture)}" : BasePath;
+        return QueryHelpers.AddQueryString(path, query);
+    }
+
+    private static ContractSearchRequest ParseSearchRequest(Dictionary<string, StringValues> query) => new()
+    {
+        Query = GetQueryValue(query, "q"),
+        SearchMode = ParseEnum(GetQueryValue(query, "mode"), ContractSearchMode.Fts),
+        Publisher = GetQueryValue(query, "publisher"),
+        PublisherIco = GetQueryValue(query, "publisherIco"),
+        Party = GetQueryValue(query, "party"),
+        PartyIco = GetQueryValue(query, "partyIco"),
+        PublishedFrom = DateOnly.TryParseExact(GetQueryValue(query, "from"), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly from) ? from : null,
+        PublishedTo = DateOnly.TryParseExact(GetQueryValue(query, "to"), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly to) ? to : null,
+        MinValueCzk = decimal.TryParse(GetQueryValue(query, "minValue"), NumberStyles.Number, CultureInfo.InvariantCulture, out decimal min) ? min : null,
+        MaxValueCzk = decimal.TryParse(GetQueryValue(query, "maxValue"), NumberStyles.Number, CultureInfo.InvariantCulture, out decimal max) ? max : null,
+        ContractId = GetQueryValue(query, "contractId"),
+        VersionId = GetQueryValue(query, "versionId"),
+        Reference = GetQueryValue(query, "reference"),
+        VersionFilter = ParseEnum(GetQueryValue(query, "version"), ContractVersionFilter.Any),
+        UpstreamFilter = ParseEnum(GetQueryValue(query, "upstream"), ContractUpstreamFilter.Any),
+        AttachmentFilter = ParseEnum(GetQueryValue(query, "attachments"), ContractAttachmentFilter.Any),
+        RuleId = GetQueryValue(query, "rule"),
+        SortBy = ParseEnum(GetQueryValue(query, "sort"), ContractSortOrder.Newest),
+        Page = int.TryParse(GetQueryValue(query, "page"), NumberStyles.None, CultureInfo.InvariantCulture, out int page) && page > 1 ? page : 1,
+    };
+
+    private static string GetQueryValue(Dictionary<string, StringValues> query, string key) =>
+        query.TryGetValue(key, out StringValues value) && !StringValues.IsNullOrEmpty(value) ? value.ToString() : null;
+
+    private static T ParseEnum<T>(string value, T defaultValue) where T : struct, Enum =>
+        Enum.TryParse(value, ignoreCase: true, out T parsed) && Enum.IsDefined(parsed) ? parsed : defaultValue;
+
+    private static bool HasAdvancedFilters(ContractSearchRequest request) =>
+        !string.IsNullOrWhiteSpace(request.Publisher) || !string.IsNullOrWhiteSpace(request.PublisherIco) ||
+        !string.IsNullOrWhiteSpace(request.Party) || !string.IsNullOrWhiteSpace(request.PartyIco) ||
+        request.PublishedFrom.HasValue || request.PublishedTo.HasValue || request.MinValueCzk.HasValue || request.MaxValueCzk.HasValue ||
+        !string.IsNullOrWhiteSpace(request.ContractId) || !string.IsNullOrWhiteSpace(request.VersionId) || !string.IsNullOrWhiteSpace(request.Reference) ||
+        request.VersionFilter != ContractVersionFilter.Any || request.UpstreamFilter != ContractUpstreamFilter.Any ||
+        request.AttachmentFilter != ContractAttachmentFilter.Any || request.SortBy != ContractSortOrder.Newest;
+
+    private async Task LoadDetailAsync(long contractId)
+    {
+        _errorMessage = null;
+        _extractorComparison = null;
+
+        try
+        {
+            _selectedDetail = await Registry.GetContractAsync(contractId, CancellationToken.None);
+
+            if (_selectedDetail is null)
+            {
+                _errorMessage = "Contract record was not found in the local mirror.";
+            }
+        }
+        catch (Exception ex)
+        {
+            _errorMessage = ex.Message;
+        }
+    }
+
+    private async Task CompareExtractorsAsync(long contractId, int attachmentIndex)
+    {
+        if (!_canManage)
+        {
+            return;
+        }
+
+        _comparingIndex = attachmentIndex;
+        _errorMessage = null;
+
+        try
+        {
+            _extractorComparison = await Registry.CompareAttachmentExtractorsAsync(contractId, attachmentIndex, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            _errorMessage = ex.Message;
+        }
+        finally
+        {
+            _comparingIndex = null;
+        }
+    }
+
+    private async Task ArchiveAttachmentAsync(long contractId, int attachmentIndex)
+    {
+        if (!_canManage)
+        {
+            return;
+        }
+
+        _archivingIndex = attachmentIndex;
+        _errorMessage = null;
+
+        try
+        {
+            LocalAttachmentRecord result = await Registry.ArchiveAttachmentOnDemandAsync(contractId, attachmentIndex, CancellationToken.None);
+
+            if (result.Status == LocalAttachmentStatus.Downloaded)
+            {
+                _noticeMessage = $"Archived '{result.FileName}' locally ({FormatBytes(result.SizeBytes ?? 0)}).";
+            }
+            else
+            {
+                _errorMessage = $"Could not archive '{result.FileName}': {result.Status} ({result.LastError})";
+            }
+
+            _selectedDetail = await Registry.GetContractAsync(contractId, CancellationToken.None);
+            await RefreshStatusAsync();
+        }
+        catch (Exception ex)
+        {
+            _errorMessage = ex.Message;
+        }
+        finally
+        {
+            _archivingIndex = null;
+        }
+    }
+
+    private async Task TriggerMetadataSyncAsync()
+    {
+        bool started = await Registry.TriggerMetadataSyncAsync(CancellationToken.None);
+        _noticeMessage = started ? "Metadata sync started in background." : "Metadata sync is already running or unsupported.";
+        await RefreshStatusAsync();
+    }
+
+    private async Task TriggerAttachmentSyncAsync()
+    {
+        bool started = Registry.TriggerAttachmentSync();
+        _noticeMessage = started ? "Subset attachment sync started in background." : "Attachment sync is already running.";
+        await RefreshStatusAsync();
+    }
+
+    private async Task PruneAttachmentsAsync()
+    {
+        int removed = await Registry.PruneUnmatchedAttachmentsAsync(CancellationToken.None);
+        _noticeMessage = $"Pruned {removed} non-pinned attachments that no longer match active rules.";
+        await RefreshStatusAsync();
+    }
+
+    private async Task AddPresetAsync(string presetId)
+    {
+        await Registry.AddPresetRuleAsync(presetId);
+        _rules = Registry.GetRetentionRules();
+        _noticeMessage = "Preset retention rule added.";
+    }
+
+    private async Task ToggleRuleAsync(RetentionRule rule)
+    {
+        await Registry.SetRetentionRuleEnabledAsync(rule.Id, !rule.Enabled);
+        _rules = Registry.GetRetentionRules();
+    }
+
+    private async Task DeleteRuleAsync(string id)
+    {
+        await Registry.DeleteRetentionRuleAsync(id);
+        _rules = Registry.GetRetentionRules();
+
+        if (_applied.RuleId == id)
+        {
+            ContractSearchRequest request = _applied.Clone();
+            request.RuleId = null;
+            request.Page = 1;
+            Navigation.NavigateTo(BuildUrl(null, request, rulesTab: _activeTab == "rules"));
+        }
+    }
+
+    private async Task CreateRuleAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_newRuleName))
+        {
+            _errorMessage = "Rule name is required.";
+            return;
+        }
+
+        var rule = new RetentionRule
+        {
+            Name = _newRuleName.Trim(),
+            Enabled = true,
+            PublisherIcos = SplitCsv(_newRulePubIcos),
+            PublisherNameContains = SplitCsv(_newRulePubKeywords),
+            SubjectContains = SplitCsv(_newRuleSubjectKeywords),
+            MinValueCzk = _newRuleMinValue,
+            PublishedAfter = _newRulePublishedAfter,
+            DownloadAttachments = _newRuleDownloadAttachments,
+            SyncEmbeddings = _newRuleSyncEmbeddings,
+            MaxAttachmentSizeBytes = Math.Max(1, _newRuleMaxSizeMb) * 1024L * 1024L,
+        };
+
+        if (!rule.HasAnyCriteria)
+        {
+            _errorMessage = "Specify at least one criterion (IČO, keyword, min value, or date).";
+            return;
+        }
+
+        await Registry.SaveRetentionRuleAsync(rule);
+        _rules = Registry.GetRetentionRules();
+        _newRuleName = string.Empty;
+        _newRulePubIcos = string.Empty;
+        _newRulePubKeywords = string.Empty;
+        _newRuleSubjectKeywords = string.Empty;
+        _newRuleMinValue = null;
+        _newRulePublishedAfter = null;
+        _errorMessage = null;
+        _noticeMessage = $"Saved retention rule '{rule.Name}'.";
+    }
+
+    private static string[] SplitCsv(string input) =>
+        string.IsNullOrWhiteSpace(input)
+            ? []
+            : input.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    private static string FormatVersionStatus(bool? active) => active switch
+    {
+        true => "Current",
+        false => "Historical",
+        null => "Unspecified"
+    };
+
+    private static string FormatBytes(long bytes)
+    {
+        if (bytes < 1024)
+        {
+            return $"{bytes} B";
+        }
+
+        if (bytes < 1024 * 1024)
+        {
+            return $"{bytes / 1024.0:F1} KB";
+        }
+
+        if (bytes < 1024L * 1024 * 1024)
+        {
+            return $"{bytes / (1024.0 * 1024.0):F1} MB";
+        }
+
+        return $"{bytes / (1024.0 * 1024.0 * 1024.0):F2} GB";
+    }
+}

@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using MihuBot.ContractRegistry;
 using MihuBot.DB.GitHub;
 using MihuBot.Molly;
 using MihuBot.RuntimeUtils;
@@ -22,6 +23,7 @@ public sealed class AvailableFeatures(IServiceProvider services, IConfiguration 
     public bool GitHubIngestion => Has<GitHubDataIngestionService>();
     public bool GitHubSearch => Has<GitHubSearchService>();
     public bool GitHubTriage => Has<IssueTriageHelper>();
+    public bool ContractRegistry => Has<ContractRegistryService>();
     public bool GitHubLogin => configuration.IsConfigured(OptionalFeatures.GitHubOAuth);
     public bool DiscordLogin => configuration.IsConfigured(OptionalFeatures.DiscordOAuth);
 

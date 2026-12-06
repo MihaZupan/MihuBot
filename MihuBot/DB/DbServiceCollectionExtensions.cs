@@ -1,5 +1,6 @@
 ﻿using Microsoft.EntityFrameworkCore;
 using MihuBot.Configuration;
+using MihuBot.ContractRegistry;
 using MihuBot.DB;
 using MihuBot.DB.GitHub;
 
@@ -49,6 +50,11 @@ public static class DbServiceCollectionExtensions
                 host.Services.GetService<IDbContextFactory<GitHubDbContext>>() is not null)
             {
                 await DatabaseSetupHelper.MigrateRemoteServerAsync<GitHubDbContext>(host);
+            }
+
+            if (host.Services.GetService<IDbContextFactory<ContractRegistryDbContext>>() is not null)
+            {
+                await DatabaseSetupHelper.MigrateRemoteServerAsync<ContractRegistryDbContext>(host);
             }
         }
         finally

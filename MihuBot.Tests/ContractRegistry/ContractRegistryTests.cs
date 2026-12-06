@@ -1,0 +1,325 @@
+using System.IO.Compression;
+using System.Text;
+using System.Xml.Linq;
+using MihuBot.ContractRegistry;
+using MihuBot.ContractRegistry.Extraction;
+
+namespace MihuBot.Tests.ContractRegistry;
+
+public sealed class ContractRegistryTests : IDisposable
+{
+    private readonly string _tempDir;
+
+    public ContractRegistryTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), $"mihubot-cr-tests-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempDir);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_tempDir))
+            {
+                Directory.Delete(_tempDir, recursive: true);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    [Fact]
+    public void TextNormalization_FoldsCzechDiacriticsAndExtractsTerms()
+    {
+        Assert.Equal("policie ceske republiky - statni zastupitelstvi", TextNormalization.FoldDiacritics("Policie České republiky - Státní zastupitelství"));
+        Assert.Equal(["vezenska", "sluzba", "cr"], TextNormalization.ExtractSearchTerms("Vězeňská služba ČR!"));
+        Assert.Equal("00007064", TextNormalization.NormalizeIco(" 00007064 "));
+        Assert.Equal(string.Empty, TextNormalization.NormalizeIco("0000-7064"));
+    }
+
+    [Fact]
+    public void ContractMetadataParser_ParsesXmlIncludingNestedForeignCurrencyAndParties()
+    {
+        XElement xml = XElement.Parse("""
+            <zaznam xmlns="http://portal.gov.cz/rejstriky/ISRS/1.2/">
+              <identifikator>
+                <idSmlouvy>123456</idSmlouvy>
+                <idVerze>789012</idVerze>
+              </identifikator>
+              <odkaz>https://smlouvy.gov.cz/smlouva/789012</odkaz>
+              <casZverejneni>2026-11-15T10:30:00+01:00</casZverejneni>
+              <smlouva>
+                <subjekt>
+                  <nazev>Policie České republiky</nazev>
+                  <ico>00007064</ico>
+                  <datovaSchranka>gs9ai55</datovaSchranka>
+                  <adresa>Strojnická 27, Praha 7</adresa>
+                </subjekt>
+                <smluvniStrana>
+                  <nazev>Dodavatel s.r.o.</nazev>
+                  <ico>27123456</ico>
+                  <datovaSchranka>ab12cd3</datovaSchranka>
+                </smluvniStrana>
+                <predmet>Nákup služebních vozidel</predmet>
+                <datumUzavreni>2026-11-10</datumUzavreni>
+                <cisloSmlouvy>P-2026-001</cisloSmlouvy>
+                <hodnotaBezDph>1000000.00</hodnotaBezDph>
+                <hodnotaVcetneDph>1210000.50</hodnotaVcetneDph>
+                <ciziMena>
+                  <hodnota>48000.25</hodnota>
+                  <mena>EUR</mena>
+                </ciziMena>
+                <schvalil>Jan Novák</schvalil>
+              </smlouva>
+              <prilohy>
+                <priloha>
+                  <nazevSouboru>smlouva_vozidla.pdf</nazevSouboru>
+                  <hash algoritmus="sha256">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</hash>
+                  <odkaz>https://smlouvy.gov.cz/smlouva/soubor/abc/smlouva_vozidla.pdf</odkaz>
+                </priloha>
+              </prilohy>
+              <platnyZaznam>1</platnyZaznam>
+            </zaznam>
+            """);
+
+        ParsedContractRecord parsed = ContractMetadataParser.ParseXmlRecord(xml, 202611);
+
+        Assert.Equal("123456", parsed.ContractId);
+        Assert.Equal("789012", parsed.VersionId);
+        Assert.True(parsed.Active);
+        Assert.Equal("Policie České republiky", parsed.Publisher);
+        Assert.Equal("00007064", parsed.PublisherIco);
+        Assert.Equal("gs9ai55", parsed.PublisherDetail?.DataBox);
+        Assert.Equal("Strojnická 27, Praha 7", parsed.PublisherDetail?.Address);
+        Assert.Equal(1_210_000.50m, parsed.ValueWithVatCzk);
+        Assert.Equal(1_000_000.00m, parsed.ValueWithoutVatCzk);
+        Assert.Equal("EUR", parsed.ForeignCurrency);
+        Assert.Equal(48_000.25m, parsed.ForeignCurrencyValue);
+        Assert.Equal("Jan Novák", parsed.ApprovedBy);
+        Assert.Single(parsed.Parties);
+        Assert.Equal("27123456", parsed.Parties[0].Ico);
+        Assert.Equal("Dodavatel s.r.o.", parsed.Parties[0].Name);
+        Assert.Single(parsed.Attachments);
+        Assert.Equal("smlouva_vozidla.pdf", parsed.Attachments[0].FileName);
+        Assert.Contains("nakup sluzebnich vozidel", parsed.SearchText, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task StreamDumpRecordsAsync_ReadsAllAdjacentRecordsWithoutSkipping()
+    {
+        string dumpPath = Path.Combine(_tempDir, "compact_dump.xml");
+        await File.WriteAllTextAsync(dumpPath,
+            "<dump><zaznam><identifikator><idSmlouvy>1</idSmlouvy><idVerze>11</idVerze></identifikator><smlouva><predmet>First</predmet></smlouva></zaznam>" +
+            "<zaznam><identifikator><idSmlouvy>2</idSmlouvy><idVerze>22</idVerze></identifikator><smlouva><predmet>Second</predmet></smlouva></zaznam>" +
+            "<zaznam><identifikator><idSmlouvy>3</idSmlouvy><idVerze>33</idVerze></identifikator><smlouva><predmet>Third</predmet></smlouva></zaznam></dump>");
+
+        List<ParsedContractRecord> records = [];
+
+        await foreach (ParsedContractRecord rec in ContractRegistryOfficialClient.StreamDumpRecordsAsync(dumpPath, 202611, CancellationToken.None))
+        {
+            records.Add(rec);
+        }
+
+        Assert.Equal(["11", "22", "33"], records.Select(r => r.VersionId).ToArray());
+    }
+
+    [Fact]
+    public void BuildStoragePath_BlocksActiveWebExtensions()
+    {
+        string sha = new('a', 64);
+        Assert.Equal($"{sha}.pdf", ContractRegistryAttachmentService.BuildStoragePath(sha, "smlouva.PDF"));
+        Assert.Equal($"{sha}.docx", ContractRegistryAttachmentService.BuildStoragePath(sha, "priloha.docx"));
+        Assert.Equal($"{sha}.bin", ContractRegistryAttachmentService.BuildStoragePath(sha, "evil.html"));
+        Assert.Equal($"{sha}.bin", ContractRegistryAttachmentService.BuildStoragePath(sha, "vector.svg"));
+        Assert.Equal($"{sha}.bin", ContractRegistryAttachmentService.BuildStoragePath(sha, "payload.xml"));
+        Assert.Equal($"{sha}.bin", ContractRegistryAttachmentService.BuildStoragePath(sha, "script.js"));
+    }
+
+    [Fact]
+    public void OfficialClient_ValidatesAllowedUrlsAndIndexXml()
+    {
+        Assert.True(ContractRegistryOfficialClient.IsAllowedMetadataUrl("https://data.smlouvy.gov.cz/index.xml"));
+        Assert.True(ContractRegistryOfficialClient.IsAllowedMetadataUrl("https://data.smlouvy.gov.cz/dump_2026_11.xml"));
+        Assert.False(ContractRegistryOfficialClient.IsAllowedMetadataUrl("https://evil.example/dump_2026_11.xml"));
+
+        Assert.True(ContractRegistryOfficialClient.IsAllowedAttachmentUrl("https://smlouvy.gov.cz/smlouva/soubor/12345/doc.pdf"));
+        Assert.False(ContractRegistryOfficialClient.IsAllowedAttachmentUrl("https://smlouvy.gov.cz/smlouva/12345"));
+        Assert.False(ContractRegistryOfficialClient.IsAllowedAttachmentUrl("http://smlouvy.gov.cz/smlouva/soubor/12345/doc.pdf"));
+
+        string indexXml = """
+            <index xmlns="http://portal.gov.cz/rejstriky/ISRS/1.2/">
+              <dump>
+                <odkaz>https://data.smlouvy.gov.cz/dump_2026_11.xml</odkaz>
+                <rok>2026</rok>
+                <mesic>11</mesic>
+                <velikostDumpu>123456</velikostDumpu>
+                <hashDumpu algoritmus="sha256">0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef</hashDumpu>
+                <casGenerovani>2026-12-01T00:00:00Z</casGenerovani>
+              </dump>
+            </index>
+            """;
+
+        List<RegistryMonthManifest> months = ContractRegistryOfficialClient.ParseIndexXml(Encoding.UTF8.GetBytes(indexXml));
+
+        Assert.Single(months);
+        Assert.Equal(202611, months[0].Month);
+        Assert.Equal(123456, months[0].ExpectedBytes);
+        Assert.Equal("sha256", months[0].HashAlgorithm);
+    }
+
+    [Fact]
+    public void RetentionRuleMatcher_MatchesPresetsAndCustomCriteria()
+    {
+        IReadOnlyList<RetentionRule> presets = RetentionRuleMatcher.GetBuiltInPresets();
+
+        var policeContract = new ContractSummary
+        {
+            Id = 1,
+            Month = 202611,
+            Published = "2026-11-15T10:00:00+01:00",
+            Publisher = "Krajské ředitelství policie hlavního města Prahy",
+            PublisherIco = "75151472",
+            Subject = "Dodávka výstroje",
+            ValueWithVatCzk = 500_000m,
+        };
+
+        var prisonContract = new ContractSummary
+        {
+            Id = 2,
+            Month = 202611,
+            Published = "2026-11-15T10:00:00+01:00",
+            Publisher = "Vězeňská služba České republiky",
+            PublisherIco = "00212423",
+            Subject = "Stravování",
+            ValueWithVatCzk = 150_000m,
+        };
+
+        var hospitalContract = new ContractSummary
+        {
+            Id = 3,
+            Month = 202611,
+            Published = "2026-11-15T10:00:00+01:00",
+            Publisher = "Fakultní nemocnice Motol",
+            PublisherIco = "00064203",
+            Subject = "Léčiva",
+            ValueWithVatCzk = 900_000m,
+        };
+
+        Assert.Contains("Policie ČR", RetentionRuleMatcher.GetMatchingRuleNames(presets, policeContract));
+        Assert.Contains("Vězeňská služba ČR", RetentionRuleMatcher.GetMatchingRuleNames(presets, prisonContract));
+        Assert.Empty(RetentionRuleMatcher.GetMatchingRuleNames(presets, hospitalContract));
+
+        var valueRule = new RetentionRule
+        {
+            Name = "High value police",
+            PublisherNameContains = ["policie"],
+            MinValueCzk = 1_000_000m,
+        };
+
+        Assert.False(RetentionRuleMatcher.Matches(valueRule, policeContract));
+        Assert.True(RetentionRuleMatcher.Matches(valueRule, policeContract with { ValueWithVatCzk = 1_500_000m }));
+    }
+
+    [Fact]
+    public void AttachmentEmbeddingChunks_RequireMeaningfulTextAndSplitLongContent()
+    {
+        Assert.Empty(ContractMetadataParser.BuildAttachmentEmbeddingChunks("Smlouva", "scan.pdf", "Str. 1\n\n  12/34 -- 56 ##"));
+        Assert.Empty(ContractMetadataParser.BuildAttachmentEmbeddingChunks("Smlouva", "scan.pdf", string.Join(' ', Enumerable.Repeat("1x2/3 4-5 x", 200))));
+
+        string text = string.Join("\n\n", Enumerable.Range(0, 400).Select(i => $"Článek {i}: Prodávající se zavazuje dodat Policii České republiky služební vozidla."));
+        List<string> chunks = ContractMetadataParser.BuildAttachmentEmbeddingChunks("Kupní smlouva", "smlouva.pdf", text, maxChunkTokens: 256, maxChunks: 5);
+
+        Assert.Equal(5, chunks.Count);
+        Assert.All(chunks, c => Assert.StartsWith("Attachment 'smlouva.pdf' of contract 'Kupní smlouva':\n", c, StringComparison.Ordinal));
+        Assert.All(chunks, c => Assert.DoesNotContain("\n\n", c, StringComparison.Ordinal));
+        Assert.StartsWith("Článek 0:", chunks[0].Split('\n')[1], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ParseDecimal_DropsAmountsOutsideStoredRange()
+    {
+        Assert.Equal(1234.57m, ContractMetadataParser.ParseDecimal("1 234,567"));
+        Assert.Null(ContractMetadataParser.ParseDecimal("10000000000000000"));
+    }
+
+    [Fact]
+    public void AttachmentRetryPolicy_BacksOffTransientFailuresAndEventuallyGivesUp()
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        (LocalAttachmentStatus status, int attempts, DateTimeOffset? next) = AttachmentRetryPolicy.Apply(LocalAttachmentStatus.Failed, 0, now);
+        Assert.Equal(LocalAttachmentStatus.Failed, status);
+        Assert.Equal(1, attempts);
+        Assert.Equal(now.AddHours(1), next);
+        Assert.False(AttachmentRetryPolicy.IsEligible(status, next, now));
+        Assert.True(AttachmentRetryPolicy.IsEligible(status, next, now.AddHours(2)));
+
+        for (int i = 1; i < 5; i++)
+        {
+            (status, attempts, next) = AttachmentRetryPolicy.Apply(LocalAttachmentStatus.Failed, attempts, now);
+        }
+
+        Assert.Equal(LocalAttachmentStatus.Failed, status);
+
+        (status, attempts, next) = AttachmentRetryPolicy.Apply(LocalAttachmentStatus.Failed, attempts, now);
+        Assert.Equal(LocalAttachmentStatus.FailedPermanently, status);
+        Assert.Null(next);
+        Assert.False(AttachmentRetryPolicy.IsEligible(status, next, now.AddYears(1)));
+
+        Assert.Equal((LocalAttachmentStatus.Downloaded, 0, (DateTimeOffset?)null), AttachmentRetryPolicy.Apply(LocalAttachmentStatus.Downloaded, attempts, now));
+    }
+
+    [Fact]
+    public async Task ExtractionPipeline_ExtractsOpenXmlAndDetectsScannedPdfEscalation()
+    {
+        // 1. Test real DOCX extraction via OpenXmlAndPlainTextExtractor
+        string docxPath = Path.Combine(_tempDir, "smlouva.docx");
+
+        using (ZipArchive zip = ZipFile.Open(docxPath, ZipArchiveMode.Create))
+        {
+            ZipArchiveEntry entry = zip.CreateEntry("word/document.xml");
+            await using var writer = new StreamWriter(entry.Open(), Encoding.UTF8);
+            await writer.WriteAsync("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>Kupní smlouva pro Policii České republiky v hodnotě 500 000 Kč.</w:t></w:r></w:p></w:body></w:document>");
+        }
+
+        var openXml = new OpenXmlAndPlainTextExtractor();
+        var pipeline = new AttachmentTextExtractionPipeline([openXml]);
+
+        AttachmentExtractionResult docxResult = await pipeline.ExtractBestAsync(docxPath, "smlouva.docx", CancellationToken.None);
+        Assert.True(docxResult.Success);
+        Assert.False(docxResult.NeedsOcrFallback);
+        Assert.Contains("Policii České republiky", docxResult.Text, StringComparison.Ordinal);
+
+        // 2. Test scanned/garbled PDF detection heuristic
+        Assert.True(ExtractionQualityHeuristics.LooksLikeScannedOrGarbled("", 3));
+        Assert.True(ExtractionQualityHeuristics.LooksLikeScannedOrGarbled("Page 1", 5));
+        Assert.False(ExtractionQualityHeuristics.LooksLikeScannedOrGarbled("Kupní smlouva uzavřená mezi Policií České republiky a dodavatelem služebních vozidel.", 1));
+
+        // 3. Test tiered escalation: fast extractor flags NeedsOcrFallback -> pipeline escalates to OCR extractor
+        var stubFast = new StubExtractor("FastPDF", priority: 10, needsOcr: true, text: "1");
+        var stubOcr = new StubExtractor("OcrFallback", priority: 30, needsOcr: false, text: "Plný text smlouvy z OCR");
+        var tieredPipeline = new AttachmentTextExtractionPipeline([stubOcr, stubFast]);
+
+        AttachmentExtractionResult best = await tieredPipeline.ExtractBestAsync(docxPath, "scan.pdf", CancellationToken.None);
+        Assert.Equal("OcrFallback", best.ExtractorName);
+        Assert.Equal("Plný text smlouvy z OCR", best.Text);
+
+        IReadOnlyList<AttachmentExtractionResult> comparison = await tieredPipeline.CompareAllExtractorsAsync(docxPath, "scan.pdf", CancellationToken.None);
+        Assert.Equal(2, comparison.Count);
+        Assert.Equal("FastPDF", comparison[0].ExtractorName);
+        Assert.Equal("OcrFallback", comparison[1].ExtractorName);
+    }
+
+    private sealed class StubExtractor(string name, int priority, bool needsOcr, string text) : IContractAttachmentTextExtractor
+    {
+        public string Name => name;
+        public int Priority => priority;
+        public bool IsAvailable => true;
+        public string AvailabilityNote => "Stub";
+        public bool SupportsExtension(string extension) => true;
+        public Task<AttachmentExtractionResult> ExtractAsync(string filePath, string fileName, CancellationToken cancellationToken) =>
+            Task.FromResult(new AttachmentExtractionResult { ExtractorName = name, Success = true, Text = text, PageCount = 1, NeedsOcrFallback = needsOcr });
+    }
+}

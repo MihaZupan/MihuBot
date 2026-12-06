@@ -30,6 +30,7 @@ public static class OptionalFeatures
     public static readonly OptionalFeature GitHub = new("GitHub API access (runtime-utils jobs, data ingestion, self-update)", "GitHub:Token");
     public static readonly OptionalFeature GitHubOAuth = new("Signing in with GitHub", $"GitHub:ClientId{Constants.DevSuffix}", $"GitHub:ClientSecret{Constants.DevSuffix}");
     public static readonly OptionalFeature GitHubDatabase = new("GitHub data database (ingestion, search, triage, duplicate detection)", "GitHub-PostgreSQL:ConnectionString");
+    public static readonly OptionalFeature ContractRegistryDatabase = new("Czech Contract Registry PostgreSQL database (metadata sync, search, subset archival)", "ContractRegistry-PostgreSQL:ConnectionString");
     public static readonly OptionalFeature Hetzner = new("Hetzner runner VMs (jobs fall back to Azure VMs)", "Hetzner:ApiKey");
     public static readonly OptionalFeature Jellyfin = new("Jellyfin integration (!pirate)", "Jellyfin:Host", "Jellyfin:ApiKey");
     public static readonly OptionalFeature GoogleMaps = new("Map images for Telegram location updates", "GoogleMaps:ApiKey");
@@ -92,6 +93,7 @@ public static class OptionalFeatures
         AzureOpenAI3,
         AzureStorage,
         AzureStorageRuntimeUtils,
+        ContractRegistryDatabase,
         DiscordOAuth,
         GitHub,
         GitHubDatabase,

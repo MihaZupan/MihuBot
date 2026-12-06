@@ -37,10 +37,12 @@ dotnet test MihuBot.Tests --filter "FullyQualifiedName~TryGetSshSignaturePublicK
 - **Web UI** (`Components/`): Blazor Server. Pages live in `Components/Pages`, auth via
   `@attribute [Authorize("Admin")]` / `[Authorize(Policy = "Discord")]` / `"GitHub"` policies defined in `Program.cs`.
 - **APIs** (`API/`): plain MVC controllers.
-- **Data** (`DB/`): five `DbContext`s. Four are SQLite files under `State/` (`MihuBotDbContext`,
-  `LogsDbContext`, `StorageDbContext`, `MollyDbContext`), one is PostgreSQL (`GitHubDbContext`, only when
-  `GitHub-PostgreSQL:ConnectionString` is set). All are registered as *pooled context factories* in
-  `DB/DbServiceCollectionExtensions.cs`, which also runs migrations at startup. Migrations live in
+- **Data** (`DB/`): six `DbContext`s. Four are SQLite files under `State/` (`MihuBotDbContext`,
+  `LogsDbContext`, `StorageDbContext`, `MollyDbContext`), two are PostgreSQL (`GitHubDbContext`, only when
+  `GitHub-PostgreSQL:ConnectionString` is set, and `ContractRegistryDbContext` in `ContractRegistry/`, only when
+  `ContractRegistry-PostgreSQL:ConnectionString` is set). All are registered as *pooled context factories*
+  (the contract registry one in `ContractRegistryServiceCollectionExtensions.cs`, the rest in
+  `DB/DbServiceCollectionExtensions.cs`), and `RunDatabaseMigrations` applies migrations at startup. Migrations live in
   `Migrations/<ContextName>Db/` (except `MihuBotDbContext`, whose migrations are directly in `Migrations/`).
 - **RuntimeUtils** (`RuntimeUtils/`): dotnet/runtime automation. Jobs derive from `JobBase` (`Jobs/`),
   provisioning Azure/Hetzner/Helix runners; `DataIngestion.GitHub/` mirrors GitHub issues/PRs into the

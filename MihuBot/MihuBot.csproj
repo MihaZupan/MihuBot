@@ -16,6 +16,7 @@
   <ItemGroup>
     <PackageReference Include="AspNet.Security.OAuth.Discord" Version="11.0.0" />
     <PackageReference Include="AspNet.Security.OAuth.GitHub" Version="11.0.0" />
+    <PackageReference Include="Azure.AI.DocumentIntelligence" Version="1.0.0" />
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
     <PackageReference Include="Azure.AI.OpenAI" Version="2.8.0-beta.1" />
     <PackageReference Include="Azure.Communication.Email" Version="1.1.0" />
@@ -30,6 +31,7 @@
     <PackageReference Include="Discord.Net" Version="3.20.2" />
     <PackageReference Include="Discord.Net.WebSocket" Version="3.20.3-mihubot.1" />
     <PackageReference Include="Discord.Net.Dave" Version="3.20.3-mihubot.1" />
+    <PackageReference Include="PdfPig" Version="0.1.16" />
     <PackageReference Include="QRCoder" Version="1.9.0" />
     <PackageReference Include="Whisper.net" Version="1.9.1" />
     <PackageReference Include="Whisper.net.Runtime" Version="1.9.1" />

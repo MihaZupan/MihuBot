@@ -2,7 +2,7 @@
 #
 # MihuBot is published as a self-contained single-file linux-x64 build, so this
 # image only needs the native OS dependencies plus the external tools the bot
-# shells out to (ffmpeg, yt-dlp, Deno) and Discord voice native libs (opus, sodium, DAVE).
+# shells out to (ffmpeg, yt-dlp, Deno, Tesseract + Poppler for contract OCR) and Discord voice native libs (opus, sodium, DAVE).
 # `git` is included so build-latest.sh can build the app from source when
 # bootstrapping a fresh host (the .NET SDK is fetched on demand into a temp dir).
 #
@@ -35,6 +35,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libopus0 \
         libsodium23 \
         ffmpeg \
+        poppler-utils \
+        tesseract-ocr \
+        tesseract-ocr-ces \
+        tesseract-ocr-eng \
     && ln -s /usr/lib/x86_64-linux-gnu/libopus.so.0 /usr/local/lib/libopus.so \
     && ln -s /usr/lib/x86_64-linux-gnu/libsodium.so.23 /usr/local/lib/libsodium.so \
     && curl -fsSL "https://github.com/discord/libdave/releases/download/v${LIBDAVE_VERSION}/cpp/libdave-Linux-X64-boringssl.zip" \
@@ -58,6 +62,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Fail the image build if a voice library or its native dependencies cannot load.
 RUN python3 -c 'import ctypes; ctypes.CDLL("libopus.so").opus_get_version_string(); assert ctypes.CDLL("libsodium.so").sodium_init() >= 0; assert ctypes.CDLL("libdave.so").daveMaxSupportedProtocolVersion() > 0'
+
+# Fail the image build if contract OCR (tesseract ces+eng, pdftoppm) is unusable.
+RUN tesseract --list-langs | grep -qx ces \
+    && tesseract --list-langs | grep -qx eng \
+    && command -v pdftoppm
 
 COPY run.sh build-latest.sh /usr/local/bin/
 # Normalise line endings (in case of a CRLF checkout) and make executable.
