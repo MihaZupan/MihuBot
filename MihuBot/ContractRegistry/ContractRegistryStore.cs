@@ -574,18 +574,28 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         await using ContractRegistryDbContext db = await dbFactory.CreateDbContextAsync(cancellationToken);
         db.Database.SetCommandTimeout(TimeSpan.FromMinutes(30));
 
-        var matches = await ApplyRuleFilter(db.Contracts.AsNoTracking(), rule)
-            .Select(c => new { c.Id, HasAttachments = c.AttachmentCount > 0 })
-            .ToListAsync(cancellationToken);
+        Dictionary<long, bool> matches = [];
+
+        foreach (IQueryable<CrContractEntry> branch in GetRuleFilterBranches(db.Contracts.AsNoTracking(), rule))
+        {
+            var branchMatches = await branch
+                .Select(c => new { c.Id, HasAttachments = c.AttachmentCount > 0 })
+                .ToListAsync(cancellationToken);
+
+            foreach (var match in branchMatches)
+            {
+                matches[match.Id] = match.HasAttachments;
+            }
+        }
 
         if (embeddings)
         {
-            await EnqueueAsync(db, ContractBacklogQueue.Embeddings, [.. matches.Select(m => m.Id)], force, cancellationToken);
+            await EnqueueAsync(db, ContractBacklogQueue.Embeddings, [.. matches.Keys], force, cancellationToken);
         }
 
         if (attachments)
         {
-            await EnqueueAsync(db, ContractBacklogQueue.Attachments, [.. matches.Where(m => m.HasAttachments).Select(m => m.Id)], force, cancellationToken);
+            await EnqueueAsync(db, ContractBacklogQueue.Attachments, [.. matches.Where(m => m.Value).Select(m => m.Key)], force, cancellationToken);
         }
 
         ServiceInfo.LastQueryTimes[$"ContractRegistry rule backfill: {rule.Name}"] = Stopwatch.GetElapsedTime(start);
@@ -1197,7 +1207,8 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             db.Attachments.Remove(removed);
         }
     }
-    private static IQueryable<CrContractEntry> ApplyRuleFilter(IQueryable<CrContractEntry> query, RetentionRule rule)
+
+    private static IQueryable<CrContractEntry> ApplyRuleValueFilters(IQueryable<CrContractEntry> query, RetentionRule rule)
     {
         if (rule.MinValueCzk.HasValue)
         {
@@ -1211,6 +1222,11 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             query = query.Where(c => c.PublishedAt != null && c.PublishedAt.CompareTo(after) >= 0);
         }
 
+        return query;
+    }
+
+    private static (string[] PubIcos, string[] PartyIcos, string? KeywordTsQuery) GetRuleFilterTerms(RetentionRule rule)
+    {
         string[] pubIcos = rule.PublisherIcos.Select(TextNormalization.NormalizeIco).Where(s => s.Length > 0).ToArray();
         string[] partyIcos = rule.PartyIcos.Select(TextNormalization.NormalizeIco).Where(s => s.Length > 0).ToArray();
         string[] kwQueries = rule.PublisherNameContains
@@ -1221,9 +1237,53 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             .Select(terms => string.Join(" & ", terms.Select(TextNormalization.ToTsQueryTerm)))
             .ToArray();
 
-        string? combinedKeywordTsQuery = kwQueries.Length > 0
+        string? keywordTsQuery = kwQueries.Length > 0
             ? string.Join(" | ", kwQueries.Select(q => $"({q})"))
             : null;
+
+        return (pubIcos, partyIcos, keywordTsQuery);
+    }
+
+    /// <summary>
+    /// Splits the rule's OR-ed criteria into separate queries. PostgreSQL can't combine a correlated EXISTS on cr_parties
+    /// with index scans on cr_contracts, so a single OR-ed query degrades to a full table scan.
+    /// </summary>
+    private static List<IQueryable<CrContractEntry>> GetRuleFilterBranches(IQueryable<CrContractEntry> query, RetentionRule rule)
+    {
+        query = ApplyRuleValueFilters(query, rule);
+
+        var (pubIcos, partyIcos, keywordTsQuery) = GetRuleFilterTerms(rule);
+
+        List<IQueryable<CrContractEntry>> branches = [];
+
+        if (pubIcos.Length > 0)
+        {
+            branches.Add(query.Where(c => c.PublisherIco != null && pubIcos.Contains(c.PublisherIco)));
+        }
+
+        if (partyIcos.Length > 0)
+        {
+            branches.Add(query.Where(c => c.Parties.Any(p => p.Ico != null && partyIcos.Contains(p.Ico))));
+        }
+
+        if (keywordTsQuery is not null)
+        {
+            branches.Add(query.Where(c => c.SearchVector.Matches(EF.Functions.ToTsQuery("simple", keywordTsQuery))));
+        }
+
+        if (branches.Count == 0)
+        {
+            branches.Add(query);
+        }
+
+        return branches;
+    }
+
+    private static IQueryable<CrContractEntry> ApplyRuleFilter(IQueryable<CrContractEntry> query, RetentionRule rule)
+    {
+        query = ApplyRuleValueFilters(query, rule);
+
+        var (pubIcos, partyIcos, combinedKeywordTsQuery) = GetRuleFilterTerms(rule);
 
         bool hasPubIcos = pubIcos.Length > 0;
         bool hasPartyIcos = partyIcos.Length > 0;
