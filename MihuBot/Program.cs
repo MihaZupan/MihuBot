@@ -65,6 +65,12 @@ try
     // Allows supplying config (e.g. an Azure service principal) when running outside of Azure.
     builder.Configuration.AddJsonFile("credentials.json", optional: true);
 
+    if (builder.Configuration["PauseStartup"] == "true")
+    {
+        Console.WriteLine("TEMP: Waiting before starting ...");
+        while (Console.ReadLine() != "start") { }
+    }
+
     if (builder.Configuration.IsPersonalAzureEnabled())
     {
         ProgramState.AzureCredential = CreateAzureCredential(builder.Configuration);
