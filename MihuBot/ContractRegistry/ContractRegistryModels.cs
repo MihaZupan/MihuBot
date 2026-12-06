@@ -190,6 +190,7 @@ public sealed record ContractSearchResponse
     public ContractSearchMode SearchModeUsed { get; init; }
     public bool SemanticAvailable { get; init; }
     public string? Notice { get; init; }
+    public string? QueryPlan { get; init; }
 }
 
 public sealed record ContractRegistryStoreStats

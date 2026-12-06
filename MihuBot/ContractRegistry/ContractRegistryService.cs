@@ -79,6 +79,18 @@ public sealed class ContractRegistryService
             cancellationToken);
     }
 
+    /// <summary>Debugging aid: returns the PostgreSQL query plans for the keyword part of a search instead of its results. Never cached.</summary>
+    public Task<ContractSearchResponse> ExplainSearchAsync(ContractSearchRequest request, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        RetentionRule? filterRule = !string.IsNullOrWhiteSpace(request.RuleId)
+            ? _retentionStore.GetRules().FirstOrDefault(r => string.Equals(r.Id, request.RuleId, StringComparison.Ordinal))
+            : null;
+
+        return _store.ExplainSearchAsync(CloneAsFtsRequest(request), filterRule, cancellationToken);
+    }
+
     private async Task<ContractSearchResponse> SearchCoreAsync(ContractSearchRequest request, CancellationToken cancellationToken)
     {
         IReadOnlyList<RetentionRule> allRules = _retentionStore.GetRules();

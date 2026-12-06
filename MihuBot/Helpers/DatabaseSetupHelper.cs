@@ -48,6 +48,9 @@ public static class DatabaseSetupHelper
         IDbContextFactory<TDbContext> factory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<TDbContext>>();
         await using TDbContext db = factory.CreateDbContext();
 
+        // Migrations may build indexes over large existing tables, which takes far longer than the default command timeout.
+        db.Database.SetCommandTimeout(TimeSpan.FromHours(2));
+
         for (int attempt = 1; attempt <= 5; attempt++)
         {
             try

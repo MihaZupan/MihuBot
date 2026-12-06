@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Globalization;
 using System.Linq.Expressions;
 using Microsoft.EntityFrameworkCore;
@@ -40,7 +41,14 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         };
     }
 
-    public async Task<ContractSearchResponse> SearchAsync(ContractSearchRequest request, RetentionRule? filterRule, CancellationToken cancellationToken)
+    public Task<ContractSearchResponse> SearchAsync(ContractSearchRequest request, RetentionRule? filterRule, CancellationToken cancellationToken) =>
+        SearchAsync(request, filterRule, explain: false, cancellationToken);
+
+    /// <summary>Runs <c>EXPLAIN (ANALYZE, BUFFERS)</c> on the queries a search would execute, instead of returning results.</summary>
+    public Task<ContractSearchResponse> ExplainSearchAsync(ContractSearchRequest request, RetentionRule? filterRule, CancellationToken cancellationToken) =>
+        SearchAsync(request, filterRule, explain: true, cancellationToken);
+
+    private async Task<ContractSearchResponse> SearchAsync(ContractSearchRequest request, RetentionRule? filterRule, bool explain, CancellationToken cancellationToken)
     {
         Stopwatch sw = Stopwatch.StartNew();
 
@@ -50,35 +58,30 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         await using ContractRegistryDbContext db = await dbFactory.CreateDbContextAsync(cancellationToken);
         IQueryable<CrContractEntry> query = db.Contracts.AsNoTracking();
 
-        List<string> contentTerms = [.. TextNormalization.ExtractSearchTerms(request.Query).Select(t => $"{t}:*")];
+        List<string> contentTerms = [.. TextNormalization.ExtractSearchTerms(request.Query).Select(TextNormalization.ToTsQueryTerm)];
         List<string> entityTerms = [];
 
         foreach (string term in TextNormalization.ExtractSearchTerms(request.Publisher))
         {
-            entityTerms.Add($"{term}:*");
+            entityTerms.Add(TextNormalization.ToTsQueryTerm(term));
         }
 
         foreach (string term in TextNormalization.ExtractSearchTerms(request.Party))
         {
-            entityTerms.Add($"{term}:*");
+            entityTerms.Add(TextNormalization.ToTsQueryTerm(term));
         }
 
         string? contentTsQuery = contentTerms.Count > 0 ? string.Join(" & ", contentTerms) : null;
         string? entityTsQuery = entityTerms.Count > 0 ? string.Join(" & ", entityTerms) : null;
         string? tsQuery = contentTerms.Count + entityTerms.Count > 0 ? string.Join(" & ", contentTerms.Concat(entityTerms)) : null;
 
-        if (contentTsQuery is not null)
-        {
-            // Union both GIN-indexed matches (metadata + extracted attachment text) into one id set instead of a correlated
-            // OR EXISTS, so neither side degrades into a sequential scan and no pre-filter cap can drop matches.
-            IQueryable<long> contentMatchIds = db.Contracts
-                .Where(c => c.SearchVector.Matches(EF.Functions.ToTsQuery("simple", contentTsQuery)))
-                .Select(c => c.Id)
-                .Union(db.Attachments
-                    .Where(a => a.ExtractedSearchVector.Matches(EF.Functions.ToTsQuery("simple", contentTsQuery)))
-                    .Select(a => a.ContractId));
+        // Common terms can match millions of rows; with the default work_mem the match bitmap goes lossy and every
+        // candidate row has to be rechecked. SET LOCAL only lasts for this (read-only) transaction.
+        await using IDbContextTransaction? transaction = tsQuery is not null ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
 
-            query = query.Where(c => contentMatchIds.Contains(c.Id));
+        if (transaction is not null)
+        {
+            await db.Database.ExecuteSqlRawAsync("SET LOCAL work_mem = '256MB'", cancellationToken);
         }
 
         if (entityTsQuery is not null)
@@ -186,60 +189,64 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             query = ApplyRuleFilter(query, filterRule);
         }
 
-        List<ContractSummary> entries;
+        string? rankTsQuery = tsQuery is not null && request.SortBy == ContractSortOrder.Relevance ? tsQuery : null;
 
-        if (tsQuery is not null && request.SortBy == ContractSortOrder.Relevance)
+        // A keyword can match either the contract metadata or extracted attachment text. Rather than collecting the union of
+        // all matching ids before sorting (expensive for common terms), each side is sorted and limited on its own so
+        // PostgreSQL can stop early, and the two sorted lists are merged here.
+        IQueryable<CrContractEntry>[] sources = contentTsQuery is null
+            ? [query]
+            :
+            [
+                query.Where(c => c.SearchVector.Matches(EF.Functions.ToTsQuery("simple", contentTsQuery))),
+                query.Where(c => db.Attachments
+                    .Where(a => a.ExtractedSearchVector.Matches(EF.Functions.ToTsQuery("simple", contentTsQuery)))
+                    .Select(a => a.ContractId)
+                    .Contains(c.Id)),
+            ];
+
+        // With a single source the database can skip to the page directly; merged sources need every candidate up to the page end.
+        int dbSkip = sources.Length == 1 ? offset : 0;
+        int dbTake = sources.Length == 1 ? pageSize + 1 : offset + pageSize + 1;
+        var candidates = new List<SearchCandidate>();
+        var queryPlans = new List<string>();
+
+        foreach (IQueryable<CrContractEntry> source in sources)
         {
-            entries = await query
-                .Select(c => new
-                {
-                    Contract = c,
-                    Score = (double?)c.SearchVector.RankCoverDensity(EF.Functions.ToTsQuery("simple", tsQuery)),
-                })
-                .OrderByDescending(x => x.Score)
-                .ThenByDescending(x => x.Contract.Id)
-                .Skip(offset)
-                .Take(pageSize + 1)
-                .Select(x => new ContractSummary
-                {
-                    Id = x.Contract.Id,
-                    Month = x.Contract.Month,
-                    ContractId = x.Contract.ContractId,
-                    VersionId = x.Contract.VersionId,
-                    Published = x.Contract.PublishedAt,
-                    Signed = x.Contract.SignedAt,
-                    Active = x.Contract.Active,
-                    Subject = x.Contract.Subject,
-                    Publisher = x.Contract.Publisher,
-                    PublisherIco = x.Contract.PublisherIco,
-                    Reference = x.Contract.Reference,
-                    ValueWithoutVatCzk = x.Contract.ValueWithoutVatCzk,
-                    ValueWithVatCzk = x.Contract.ValueWithVatCzk,
-                    ForeignCurrency = x.Contract.ForeignCurrency,
-                    ForeignCurrencyValue = x.Contract.ForeignCurrencyValue,
-                    AttachmentCount = x.Contract.AttachmentCount,
-                    FirstSeenAt = x.Contract.FirstSeenAt,
-                    LastSeenAt = x.Contract.LastSeenAt,
-                    DeletedUpstreamAt = x.Contract.DeletedUpstreamAt,
-                })
-                .ToListAsync(cancellationToken);
-        }
-        else
-        {
-            // Contracts without a value are excluded so ORDER BY matches the (effective_value_czk DESC, id DESC) index.
-            IOrderedQueryable<CrContractEntry> ordered = request.SortBy switch
+            IQueryable<SearchCandidate> candidateQuery = SelectSortedCandidates(source, request.SortBy, rankTsQuery)
+                .Skip(dbSkip)
+                .Take(dbTake);
+
+            if (explain)
             {
-                ContractSortOrder.HighestValue => query.Where(c => c.EffectiveValueCzk != null).OrderByDescending(c => c.EffectiveValueCzk).ThenByDescending(c => c.Id),
-                ContractSortOrder.Oldest => query.OrderBy(c => c.PublishedAt).ThenBy(c => c.Id),
-                _ => query.OrderByDescending(c => c.PublishedAt).ThenByDescending(c => c.Id),
-            };
+                queryPlans.Add(await ExplainAsync(db, candidateQuery, cancellationToken));
+                continue;
+            }
 
-            entries = await ordered
-                .Skip(offset)
-                .Take(pageSize + 1)
-                .Select(ToSummaryExpression)
-                .ToListAsync(cancellationToken);
+            candidates.AddRange(await candidateQuery.ToListAsync(cancellationToken));
         }
+
+        if (explain)
+        {
+            return new ContractSearchResponse
+            {
+                ElapsedMs = sw.ElapsedMilliseconds,
+                SearchModeUsed = ContractSearchMode.Fts,
+                QueryPlan = string.Join("\n\n", queryPlans.Select((plan, i) => $"-- Query {i + 1} of {queryPlans.Count}\n{plan}")),
+            };
+        }
+
+        long[] pageIds = [.. SortCandidates(candidates.DistinctBy(c => c.Id), request.SortBy, rankTsQuery is not null)
+            .Skip(offset - dbSkip)
+            .Take(pageSize + 1)
+            .Select(c => c.Id)];
+
+        Dictionary<long, ContractSummary> summaries = await db.Contracts.AsNoTracking()
+            .Where(c => pageIds.Contains(c.Id))
+            .Select(ToSummaryExpression)
+            .ToDictionaryAsync(s => s.Id, cancellationToken);
+
+        List<ContractSummary> entries = [.. pageIds.Select(id => summaries[id])];
 
         bool hasMore = entries.Count > pageSize;
 
@@ -254,6 +261,87 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             HasMore = hasMore,
             ElapsedMs = sw.ElapsedMilliseconds,
             SearchModeUsed = ContractSearchMode.Fts,
+        };
+    }
+
+    // Runs the exact SQL and parameters EF would send, on the same connection/transaction (so SET LOCAL settings apply).
+    private static async Task<string> ExplainAsync<T>(ContractRegistryDbContext db, IQueryable<T> query, CancellationToken cancellationToken)
+    {
+        await db.Database.OpenConnectionAsync(cancellationToken);
+
+        try
+        {
+            await using DbCommand command = query.CreateDbCommand();
+            command.CommandText = $"EXPLAIN (ANALYZE, BUFFERS, SETTINGS)\n{command.CommandText}";
+            command.Transaction = db.Database.CurrentTransaction?.GetDbTransaction();
+
+            var plan = new StringBuilder();
+            plan.AppendLine(query.ToQueryString());
+            plan.AppendLine();
+
+            await using DbDataReader reader = await command.ExecuteReaderAsync(cancellationToken);
+
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                plan.AppendLine(reader.GetString(0));
+            }
+
+            return plan.ToString();
+        }
+        finally
+        {
+            await db.Database.CloseConnectionAsync();
+        }
+    }
+
+    private sealed class SearchCandidate
+    {
+        public long Id { get; init; }
+        public string? PublishedAt { get; init; }
+        public decimal? EffectiveValueCzk { get; init; }
+        public float Score { get; init; }
+    }
+
+    private static IQueryable<SearchCandidate> SelectSortedCandidates(IQueryable<CrContractEntry> query, ContractSortOrder sortBy, string? rankTsQuery)
+    {
+        if (rankTsQuery is not null)
+        {
+            return query
+                .Select(c => new SearchCandidate
+                {
+                    Id = c.Id,
+                    PublishedAt = c.PublishedAt,
+                    EffectiveValueCzk = c.EffectiveValueCzk,
+                    Score = c.SearchVector.RankCoverDensity(EF.Functions.ToTsQuery("simple", rankTsQuery)),
+                })
+                .OrderByDescending(c => c.Score)
+                .ThenByDescending(c => c.Id);
+        }
+
+        // Contracts without a value are excluded so ORDER BY matches the (effective_value_czk DESC, id DESC) index.
+        IOrderedQueryable<CrContractEntry> ordered = sortBy switch
+        {
+            ContractSortOrder.HighestValue => query.Where(c => c.EffectiveValueCzk != null).OrderByDescending(c => c.EffectiveValueCzk).ThenByDescending(c => c.Id),
+            ContractSortOrder.Oldest => query.OrderBy(c => c.PublishedAt).ThenBy(c => c.Id),
+            _ => query.OrderByDescending(c => c.PublishedAt).ThenByDescending(c => c.Id),
+        };
+
+        return ordered.Select(c => new SearchCandidate { Id = c.Id, PublishedAt = c.PublishedAt, EffectiveValueCzk = c.EffectiveValueCzk });
+    }
+
+    // Mirrors the database ordering in SelectSortedCandidates, including PostgreSQL's default of sorting NULLs as the largest value.
+    private static IEnumerable<SearchCandidate> SortCandidates(IEnumerable<SearchCandidate> candidates, ContractSortOrder sortBy, bool byRelevance)
+    {
+        if (byRelevance)
+        {
+            return candidates.OrderByDescending(c => c.Score).ThenByDescending(c => c.Id);
+        }
+
+        return sortBy switch
+        {
+            ContractSortOrder.HighestValue => candidates.OrderByDescending(c => c.EffectiveValueCzk).ThenByDescending(c => c.Id),
+            ContractSortOrder.Oldest => candidates.OrderBy(c => c.PublishedAt is null).ThenBy(c => c.PublishedAt, StringComparer.Ordinal).ThenBy(c => c.Id),
+            _ => candidates.OrderByDescending(c => c.PublishedAt is null).ThenByDescending(c => c.PublishedAt, StringComparer.Ordinal).ThenByDescending(c => c.Id),
         };
     }
 
@@ -1062,7 +1150,7 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             .Concat(rule.SubjectContains)
             .Select(kw => TextNormalization.ExtractSearchTerms(kw, 8))
             .Where(terms => terms.Length > 0)
-            .Select(terms => string.Join(" & ", terms.Select(t => $"{t}:*")))
+            .Select(terms => string.Join(" & ", terms.Select(TextNormalization.ToTsQueryTerm)))
             .ToArray();
 
         string? combinedKeywordTsQuery = kwQueries.Length > 0

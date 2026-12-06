@@ -399,6 +399,12 @@
                                 @(_showAdvancedFilters ? "Hide filters" : "Filters")
                             </button>
                             <button type="button" class="btn btn-outline-secondary" @onclick="ClearFiltersAsync">Clear</button>
+                            @if (_canManage)
+                            {
+                                <button type="button" class="btn btn-outline-warning" disabled="@(_isExplaining || _isLoading)" title="Run EXPLAIN ANALYZE on the keyword search queries instead of showing results" @onclick="ExplainSearchAsync">
+                                    @(_isExplaining ? "Explaining..." : "Explain")
+                                </button>
+                            }
                         </div>
                     </div>
 
@@ -500,6 +506,17 @@
                     }
                 </div>
             </div>
+
+            @if (_canManage && _queryPlan is not null)
+            {
+                <div class="card bg-dark border-warning mb-3">
+                    <div class="card-header d-flex justify-content-between align-items-center">
+                        <span>Query plan (EXPLAIN ANALYZE, keyword search only)</span>
+                        <button type="button" class="btn-close btn-close-white" aria-label="Close" @onclick="() => _queryPlan = null"></button>
+                    </div>
+                    <pre class="card-body small text-light mb-0" style="max-height: 60vh; overflow: auto;">@_queryPlan</pre>
+                </div>
+            }
 
             @if (_isLoading && _response is null)
             {
@@ -868,6 +885,8 @@
     private string _activeTab = "search";
     private bool _showAdvancedFilters;
     private bool _isLoading;
+    private bool _isExplaining;
+    private string _queryPlan;
     private int _searchVersion;
     private bool _canManage;
     private int? _comparingIndex;
@@ -1019,6 +1038,34 @@
             }
 
             StateHasChanged();
+        }
+    }
+
+    private async Task ExplainSearchAsync()
+    {
+        if (!_canManage)
+        {
+            return;
+        }
+
+        _isExplaining = true;
+        _errorMessage = null;
+
+        try
+        {
+            ContractSearchRequest request = _request.Clone();
+            request.Page = _applied.Page;
+
+            ContractSearchResponse response = await Registry.ExplainSearchAsync(request, CancellationToken.None);
+            _queryPlan = $"{response.QueryPlan}\n-- Total: {response.ElapsedMs} ms";
+        }
+        catch (Exception ex)
+        {
+            _errorMessage = $"Explain failed: {ex.Message}";
+        }
+        finally
+        {
+            _isExplaining = false;
         }
     }
 

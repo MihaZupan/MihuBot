@@ -17,7 +17,7 @@ partial class ContractRegistryDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261206021810_SimplifyAttachmentStorage";
+    public override string LastMigrationId => "20261206184432_ImproveSearchPerformance";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -315,6 +315,11 @@ partial class ContractRegistryDbContextModelSnapshot : ModelSnapshot
 
                 b.HasIndex("PublisherIco", "Id")
                     .IsDescending(false, true);
+
+                var index0 = b.HasIndex(new[] { "SearchVector" }, "IX_cr_contracts_search_vector_active")
+                    .HasFilter("active");
+
+                NpgsqlIndexBuilderExtensions.HasMethod(index0, "GIN");
 
                 b.ToTable("cr_contracts");
             });

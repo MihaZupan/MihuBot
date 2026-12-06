@@ -66,6 +66,9 @@ public static partial class TextNormalization
         return [.. terms];
     }
 
+    // Prefix-matching very short terms ("a:*", "po:*") expands to huge parts of the GIN index, so only longer terms get a prefix match.
+    public static string ToTsQueryTerm(string term) => term.Length >= 3 ? $"{term}:*" : term;
+
     public static string NormalizeIco(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))

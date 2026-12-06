@@ -26,6 +26,11 @@ public sealed class ContractRegistryDbContext(DbContextOptions<ContractRegistryD
                 .HasGeneratedTsVectorColumn(e => e.SearchVector, "simple", e => e.SearchText)
                 .HasIndex(e => e.SearchVector)
                 .HasMethod("GIN");
+
+            // Searches default to current versions; a smaller index over just those keeps common-term lookups cheaper.
+            entity.HasIndex(e => e.SearchVector, "IX_cr_contracts_search_vector_active")
+                .HasMethod("GIN")
+                .HasFilter("active");
         });
 
         modelBuilder.Entity<CrPartyEntry>(entity =>
