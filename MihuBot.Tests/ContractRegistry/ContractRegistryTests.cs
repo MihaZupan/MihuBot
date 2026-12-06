@@ -126,15 +126,15 @@ public sealed class ContractRegistryTests : IDisposable
     }
 
     [Fact]
-    public void BuildStoragePath_BlocksActiveWebExtensions()
+    public void BuildStoragePath_IsUniquePerDownloadAndBlocksActiveWebExtensions()
     {
-        string sha = new('a', 64);
-        Assert.Equal($"{sha}.pdf", ContractRegistryAttachmentService.BuildStoragePath(sha, "smlouva.PDF"));
-        Assert.Equal($"{sha}.docx", ContractRegistryAttachmentService.BuildStoragePath(sha, "priloha.docx"));
-        Assert.Equal($"{sha}.bin", ContractRegistryAttachmentService.BuildStoragePath(sha, "evil.html"));
-        Assert.Equal($"{sha}.bin", ContractRegistryAttachmentService.BuildStoragePath(sha, "vector.svg"));
-        Assert.Equal($"{sha}.bin", ContractRegistryAttachmentService.BuildStoragePath(sha, "payload.xml"));
-        Assert.Equal($"{sha}.bin", ContractRegistryAttachmentService.BuildStoragePath(sha, "script.js"));
+        Assert.Matches("^[0-9a-f]{32}\\.pdf$", ContractRegistryAttachmentService.BuildStoragePath("smlouva.PDF"));
+        Assert.EndsWith(".docx", ContractRegistryAttachmentService.BuildStoragePath("priloha.docx"), StringComparison.Ordinal);
+        Assert.EndsWith(".bin", ContractRegistryAttachmentService.BuildStoragePath("evil.html"), StringComparison.Ordinal);
+        Assert.EndsWith(".bin", ContractRegistryAttachmentService.BuildStoragePath("vector.svg"), StringComparison.Ordinal);
+        Assert.EndsWith(".bin", ContractRegistryAttachmentService.BuildStoragePath("payload.xml"), StringComparison.Ordinal);
+        Assert.EndsWith(".bin", ContractRegistryAttachmentService.BuildStoragePath("script.js"), StringComparison.Ordinal);
+        Assert.NotEqual(ContractRegistryAttachmentService.BuildStoragePath("a.pdf"), ContractRegistryAttachmentService.BuildStoragePath("a.pdf"));
     }
 
     [Fact]

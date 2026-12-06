@@ -117,9 +117,6 @@ public sealed class ContractRegistryService
         };
     }
 
-    public Task<LocalAttachmentRecord> ArchiveAttachmentOnDemandAsync(long contractId, int attachmentIndex, CancellationToken cancellationToken) =>
-        _attachmentService.ArchiveAttachmentOnDemandAsync(contractId, attachmentIndex, cancellationToken);
-
     public Task<IReadOnlyList<AttachmentExtractionResult>> CompareAttachmentExtractorsAsync(long contractId, int attachmentIndex, CancellationToken cancellationToken) =>
         _attachmentService.CompareExtractorsAsync(contractId, attachmentIndex, cancellationToken);
 

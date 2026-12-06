@@ -126,7 +126,6 @@ public sealed record ContractAttachmentInfo
     public long? LocalSizeBytes { get; init; }
     public string? ContentType { get; init; }
     public DateTimeOffset? DownloadedAtUtc { get; init; }
-    public bool Pinned { get; init; }
     public string? LastError { get; init; }
 }
 

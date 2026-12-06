@@ -256,12 +256,6 @@
                                                             </button>
                                                         }
                                                     }
-                                                    else if (_canManage)
-                                                    {
-                                                        <button type="button" class="btn btn-sm btn-outline-primary" disabled="@(_archivingIndex == att.Index)" @onclick="() => ArchiveAttachmentAsync(_selectedDetail.Summary.Id, att.Index)">
-                                                            @(_archivingIndex == att.Index ? "Archiving..." : "Archive locally")
-                                                        </button>
-                                                    }
                                                 </td>
                                             </tr>
                                         }
@@ -653,7 +647,7 @@
                                         <div class="small text-danger">@_status.LastAttachmentSyncError</div>
                                     }
                                 </dd>
-                                <dt>Local archive</dt><dd>@_status.ArchivedAttachmentCount.ToString("N0") deduplicated blobs (@FormatBytes(_status.ArchivedAttachmentBytes))</dd>
+                                <dt>Local archive</dt><dd>@_status.ArchivedAttachmentCount.ToString("N0") attachments (@FormatBytes(_status.ArchivedAttachmentBytes))</dd>
                             </dl>
                         }
 
@@ -847,7 +841,6 @@
     private bool _showAdvancedFilters;
     private bool _isLoading;
     private bool _canManage;
-    private int? _archivingIndex;
     private int? _comparingIndex;
     private IReadOnlyList<AttachmentExtractionResult> _extractorComparison;
     private string _errorMessage;
@@ -1136,42 +1129,6 @@
         }
     }
 
-    private async Task ArchiveAttachmentAsync(long contractId, int attachmentIndex)
-    {
-        if (!_canManage)
-        {
-            return;
-        }
-
-        _archivingIndex = attachmentIndex;
-        _errorMessage = null;
-
-        try
-        {
-            LocalAttachmentRecord result = await Registry.ArchiveAttachmentOnDemandAsync(contractId, attachmentIndex, CancellationToken.None);
-
-            if (result.Status == LocalAttachmentStatus.Downloaded)
-            {
-                _noticeMessage = $"Archived '{result.FileName}' locally ({FormatBytes(result.SizeBytes ?? 0)}).";
-            }
-            else
-            {
-                _errorMessage = $"Could not archive '{result.FileName}': {result.Status} ({result.LastError})";
-            }
-
-            _selectedDetail = await Registry.GetContractAsync(contractId, CancellationToken.None);
-            await RefreshStatusAsync();
-        }
-        catch (Exception ex)
-        {
-            _errorMessage = ex.Message;
-        }
-        finally
-        {
-            _archivingIndex = null;
-        }
-    }
-
     private async Task TriggerMetadataSyncAsync()
     {
         bool started = await Registry.TriggerMetadataSyncAsync(CancellationToken.None);
@@ -1189,7 +1146,7 @@
     private async Task PruneAttachmentsAsync()
     {
         int removed = await Registry.PruneUnmatchedAttachmentsAsync(CancellationToken.None);
-        _noticeMessage = $"Pruned {removed} non-pinned attachments that no longer match active rules.";
+        _noticeMessage = $"Pruned {removed} attachments that no longer match active rules.";
         await RefreshStatusAsync();
     }
 

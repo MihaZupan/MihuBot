@@ -315,7 +315,6 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
                 LocalSizeBytes = a.LocalSizeBytes,
                 ContentType = a.ContentType,
                 DownloadedAtUtc = a.DownloadedAt,
-                Pinned = a.Pinned,
                 LastError = a.LastError,
             })
             .ToList();
@@ -400,15 +399,6 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
                     IsRecipient = p.IsRecipient,
                     IsPayer = p.IsPayer,
                 }).ToList());
-    }
-
-    public async Task<ContractAttachmentSource?> GetAttachmentSourceAsync(long contractId, int attachmentIndex, CancellationToken cancellationToken)
-    {
-        await using ContractRegistryDbContext db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        return await db.Attachments.AsNoTracking()
-            .Where(a => a.ContractId == contractId && a.AttachmentIndex == attachmentIndex)
-            .Select(a => new ContractAttachmentSource(a.ContractId, a.AttachmentIndex, a.FileName, a.UpstreamUrl, a.HashValue))
-            .FirstOrDefaultAsync(cancellationToken);
     }
 
     private const int RuleScanBatchSize = 200;
@@ -627,13 +617,13 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
     {
         await using ContractRegistryDbContext db = await dbFactory.CreateDbContextAsync(cancellationToken);
 
-        var grouped = await db.Attachments.AsNoTracking()
-            .Where(a => a.LocalStatus == (int)LocalAttachmentStatus.Downloaded && a.StoragePath != null)
-            .GroupBy(a => a.StoragePath!)
-            .Select(g => new { Size = g.Max(x => x.LocalSizeBytes ?? 0L) })
-            .ToListAsync(cancellationToken);
+        IQueryable<CrAttachmentEntry> archived = db.Attachments.AsNoTracking()
+            .Where(a => a.LocalStatus == (int)LocalAttachmentStatus.Downloaded && a.StoragePath != null);
 
-        return (grouped.Count, grouped.Sum(g => g.Size));
+        int count = await archived.CountAsync(cancellationToken);
+        long totalBytes = await archived.SumAsync(a => a.LocalSizeBytes ?? 0L, cancellationToken);
+
+        return (count, totalBytes);
     }
 
     public async Task<Dictionary<long, int>> GetLocalAttachmentCountsAsync(IReadOnlyList<long> contractIds, CancellationToken cancellationToken)
@@ -671,7 +661,7 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
 
             result[a.AttachmentIndex] = new LocalAttachmentRecord(
                 a.ContractId, a.AttachmentIndex, a.FileName, status, a.StoragePath, localUrl,
-                a.LocalSizeBytes, a.ContentType, a.DownloadedAt, a.Pinned, a.LastError);
+                a.LocalSizeBytes, a.ContentType, a.DownloadedAt, a.LastError);
         }
 
         return result;
@@ -717,7 +707,6 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         entry.LocalSizeBytes = record.SizeBytes;
         entry.ContentType = record.ContentType;
         entry.DownloadedAt = record.DownloadedAtUtc;
-        entry.Pinned = entry.Pinned || record.Pinned;
         entry.LastError = record.LastError;
 
         if (!string.IsNullOrEmpty(record.ExtractedText))
@@ -733,37 +722,18 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         return true;
     }
 
-    public async Task<IReadOnlySet<string>> GetReferencedStoragePathsAsync(IReadOnlyCollection<string> storagePaths, CancellationToken cancellationToken)
-    {
-        if (storagePaths.Count == 0)
-        {
-            return new HashSet<string>(StringComparer.Ordinal);
-        }
-
-        await using ContractRegistryDbContext db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        string[] paths = [.. storagePaths];
-
-        List<string> referenced = await db.Attachments.AsNoTracking()
-            .Where(a => a.StoragePath != null && paths.Contains(a.StoragePath))
-            .Select(a => a.StoragePath!)
-            .Distinct()
-            .ToListAsync(cancellationToken);
-
-        return referenced.ToHashSet(StringComparer.Ordinal);
-    }
-
-    public async Task<IReadOnlyList<LocalAttachmentRecord>> GetNonPinnedDownloadedAttachmentsAsync(CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<LocalAttachmentRecord>> GetDownloadedAttachmentsAsync(CancellationToken cancellationToken)
     {
         await using ContractRegistryDbContext db = await dbFactory.CreateDbContextAsync(cancellationToken);
 
         List<CrAttachmentEntry> rows = await db.Attachments.AsNoTracking()
-            .Where(a => !a.Pinned && a.LocalStatus == (int)LocalAttachmentStatus.Downloaded && a.StoragePath != null)
+            .Where(a => a.LocalStatus == (int)LocalAttachmentStatus.Downloaded && a.StoragePath != null)
             .ToListAsync(cancellationToken);
 
         return rows.Select(a => new LocalAttachmentRecord(
             a.ContractId, a.AttachmentIndex, a.FileName, LocalAttachmentStatus.Downloaded, a.StoragePath,
             ContractRegistryAttachmentService.GetPublicStorageUrl(a.StoragePath!),
-            a.LocalSizeBytes, a.ContentType, a.DownloadedAt, Pinned: false, LastError: null)).ToList();
+            a.LocalSizeBytes, a.ContentType, a.DownloadedAt, LastError: null)).ToList();
     }
 
     public async Task<IReadOnlyList<string>> ClearLocalAttachmentStatesAsync(IReadOnlyList<(long ContractId, int AttachmentIndex)> items, CancellationToken cancellationToken)
@@ -779,10 +749,10 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         var targetSet = new HashSet<(long, int)>(items);
 
         List<CrAttachmentEntry> rows = await db.Attachments
-            .Where(a => contractIds.Contains(a.ContractId) && !a.Pinned)
+            .Where(a => contractIds.Contains(a.ContractId))
             .ToListAsync(cancellationToken);
 
-        var candidatePaths = new HashSet<string>(StringComparer.Ordinal);
+        var clearedPaths = new List<string>();
 
         foreach (CrAttachmentEntry row in rows)
         {
@@ -793,7 +763,7 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
 
             if (!string.IsNullOrEmpty(row.StoragePath))
             {
-                candidatePaths.Add(row.StoragePath);
+                clearedPaths.Add(row.StoragePath);
             }
 
             row.LocalStatus = 0;
@@ -807,20 +777,7 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         }
 
         await db.SaveChangesAsync(cancellationToken);
-
-        if (candidatePaths.Count == 0)
-        {
-            return [];
-        }
-
-        string[] pathArray = [.. candidatePaths];
-        HashSet<string> stillReferenced = (await db.Attachments.AsNoTracking()
-            .Where(a => a.LocalStatus == (int)LocalAttachmentStatus.Downloaded && a.StoragePath != null && pathArray.Contains(a.StoragePath))
-            .Select(a => a.StoragePath!)
-            .Distinct()
-            .ToListAsync(cancellationToken)).ToHashSet(StringComparer.Ordinal);
-
-        return pathArray.Where(p => !stillReferenced.Contains(p)).ToList();
+        return clearedPaths;
     }
 
     public async Task SaveCatalogAsync(DateTime fetchedUtc, IReadOnlyList<RegistryMonthManifest> months, CancellationToken cancellationToken)

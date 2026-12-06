@@ -8,7 +8,7 @@ using MihuBot.Storage;
 namespace MihuBot.ContractRegistry;
 
 /// <summary>
-/// Manages local, deduplicated attachment storage for selected subsets of contracts using
+/// Manages local attachment storage for selected subsets of contracts using
 /// MihuBot's existing <see cref="StorageService"/> container (<c>/s/contract-registry/...</c>)
 /// and persists attachment state in <see cref="ContractRegistryStore"/> (PostgreSQL <c>cr_attachments</c>).
 /// </summary>
@@ -27,7 +27,6 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
     private readonly AttachmentTextExtractionPipeline? _extractionPipeline;
     private readonly ILogger<ContractRegistryAttachmentService> _logger;
     private readonly SemaphoreSlim _syncLock = new(1, 1);
-    private readonly SemaphoreSlim _blobGcLock = new(1, 1);
     private readonly SemaphoreSlim _extractCompareLock = new(2, 2);
     private readonly Dictionary<string, long?> _ruleCursors = [];
 
@@ -98,18 +97,6 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
     public Task<Dictionary<long, int>> GetLocalAttachmentCountsAsync(IReadOnlyList<long> contractIds, CancellationToken cancellationToken) =>
         _store.GetLocalAttachmentCountsAsync(contractIds, cancellationToken);
 
-    public async Task<LocalAttachmentRecord> ArchiveAttachmentOnDemandAsync(long contractId, int attachmentIndex, CancellationToken cancellationToken)
-    {
-        ContractAttachmentSource? source = await _store.GetAttachmentSourceAsync(contractId, attachmentIndex, cancellationToken);
-
-        if (source is null)
-        {
-            throw new FileNotFoundException($"Attachment {attachmentIndex} not found for contract {contractId}.");
-        }
-
-        return await DownloadAndStoreAttachmentAsync(source, DefaultMaxAttachmentBytes, pinned: true, cancellationToken);
-    }
-
     public async Task RunRetentionSyncOnceAsync(int maxDownloadsPerPass, CancellationToken cancellationToken)
     {
         if (!await _syncLock.WaitAsync(0, cancellationToken))
@@ -167,7 +154,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
 
                     attempted++;
                     _syncProgress = $"Archiving '{candidate.FileName}' ({attempted}/{maxDownloadsPerPass}, rule '{rule.Name}')...";
-                    LocalAttachmentRecord rec = await DownloadAndStoreAttachmentAsync(candidate, maxBytes, pinned: false, cancellationToken);
+                    LocalAttachmentRecord rec = await DownloadAndStoreAttachmentAsync(candidate, maxBytes, cancellationToken);
 
                     if (rec.Status == LocalAttachmentStatus.Downloaded)
                     {
@@ -196,20 +183,20 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
             .Where(r => r.Enabled && r.DownloadAttachments && r.HasAnyCriteria)
             .ToList();
 
-        IReadOnlyList<LocalAttachmentRecord> nonPinned = await _store.GetNonPinnedDownloadedAttachmentsAsync(cancellationToken);
+        IReadOnlyList<LocalAttachmentRecord> downloaded = await _store.GetDownloadedAttachmentsAsync(cancellationToken);
 
-        if (nonPinned.Count == 0)
+        if (downloaded.Count == 0)
         {
             return 0;
         }
 
-        long[] distinctContractIds = nonPinned.Select(x => x.ContractId).Distinct().ToArray();
+        long[] distinctContractIds = downloaded.Select(x => x.ContractId).Distinct().ToArray();
         IReadOnlyDictionary<long, ContractSummary> summaries = await _store.GetSummariesByIdsAsync(distinctContractIds, cancellationToken);
         IReadOnlyDictionary<long, IReadOnlyList<ContractParty>> partiesByContract = await _store.GetPartiesByContractIdsAsync(distinctContractIds, cancellationToken);
 
         List<(long ContractId, int AttachmentIndex)> toRemove = [];
 
-        foreach (LocalAttachmentRecord item in nonPinned)
+        foreach (LocalAttachmentRecord item in downloaded)
         {
             partiesByContract.TryGetValue(item.ContractId, out IReadOnlyList<ContractParty>? parties);
             bool stillMatched = summaries.TryGetValue(item.ContractId, out ContractSummary? summary) &&
@@ -226,50 +213,18 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
             return 0;
         }
 
-        await _blobGcLock.WaitAsync(cancellationToken);
-
-        try
-        {
-            IReadOnlyList<string> unreferencedStoragePaths = await _store.ClearLocalAttachmentStatesAsync(toRemove, cancellationToken);
-
-            foreach (string storagePath in unreferencedStoragePaths)
-            {
-                await _storage.DeleteAsync(StorageContainerName, storagePath, cancellationToken);
-            }
-        }
-        finally
-        {
-            _blobGcLock.Release();
-        }
+        IReadOnlyList<string> clearedStoragePaths = await _store.ClearLocalAttachmentStatesAsync(toRemove, cancellationToken);
+        await DeleteBlobsAsync(clearedStoragePaths, cancellationToken);
 
         return toRemove.Count;
     }
 
-    /// <summary>Deletes blobs that are no longer referenced by any attachment row (e.g. after an upstream file was replaced or removed).</summary>
-    public async Task DeleteUnreferencedBlobsAsync(IReadOnlyCollection<string> storagePaths, CancellationToken cancellationToken)
+    /// <summary>Deletes blobs whose attachment rows no longer reference them (e.g. after an upstream file was replaced or removed).</summary>
+    public async Task DeleteBlobsAsync(IEnumerable<string> storagePaths, CancellationToken cancellationToken)
     {
-        if (storagePaths.Count == 0)
+        foreach (string storagePath in storagePaths)
         {
-            return;
-        }
-
-        await _blobGcLock.WaitAsync(cancellationToken);
-
-        try
-        {
-            IReadOnlySet<string> referenced = await _store.GetReferencedStoragePathsAsync(storagePaths, cancellationToken);
-
-            foreach (string storagePath in storagePaths)
-            {
-                if (!referenced.Contains(storagePath))
-                {
-                    await _storage.DeleteAsync(StorageContainerName, storagePath, cancellationToken);
-                }
-            }
-        }
-        finally
-        {
-            _blobGcLock.Release();
+            await _storage.DeleteAsync(StorageContainerName, storagePath, cancellationToken);
         }
     }
 
@@ -304,7 +259,9 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
         }
     }
 
-    public static string BuildStoragePath(string sha512Hex, string fileName)
+    // Every download gets its own blob owned by a single attachment row, so stale blobs can be deleted
+    // without reference counting and without racing a concurrent re-download of the same attachment.
+    public static string BuildStoragePath(string fileName)
     {
         ReadOnlySpan<char> ext = Path.GetExtension(fileName.AsSpan()).TrimStart('.');
         // Restrict to non-active extensions so untrusted upstream attachments (e.g. .html, .svg, .xml)
@@ -312,7 +269,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
         string safeExt = s_safeInlineExtensions.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(ext, out string? canonical)
             ? canonical
             : "bin";
-        return $"{sha512Hex}.{safeExt}";
+        return $"{Guid.NewGuid():N}.{safeExt}";
     }
 
     public static string GetPublicStorageUrl(string storagePath) => $"/s/{StorageContainerName}/{storagePath}";
@@ -328,11 +285,11 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
         _containerReady = true;
     }
 
-    private async Task<LocalAttachmentRecord> DownloadAndStoreAttachmentAsync(ContractAttachmentSource source, long maxBytes, bool pinned, CancellationToken cancellationToken)
+    private async Task<LocalAttachmentRecord> DownloadAndStoreAttachmentAsync(ContractAttachmentSource source, long maxBytes, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(source.UpstreamUrl))
         {
-            var missing = new LocalAttachmentRecord(source.ContractId, source.AttachmentIndex, source.FileName, LocalAttachmentStatus.MissingUpstream, null, null, null, null, null, pinned, "No upstream URL in metadata.");
+            var missing = new LocalAttachmentRecord(source.ContractId, source.AttachmentIndex, source.FileName, LocalAttachmentStatus.MissingUpstream, null, null, null, null, null, "No upstream URL in metadata.");
             await _store.SaveLocalAttachmentStateAsync(missing, source, cancellationToken);
             return missing;
         }
@@ -347,7 +304,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
             {
                 await EnsureContainerReadyAsync(cancellationToken);
 
-                string storagePath = BuildStoragePath(download.Sha512Hex, source.FileName);
+                string storagePath = BuildStoragePath(source.FileName);
 
                 string? extractedText = null;
                 string? extractedBy = null;
@@ -374,38 +331,33 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
                     download.SizeBytes,
                     download.ContentType,
                     DateTimeOffset.UtcNow,
-                    pinned,
                     null,
                     extractedText,
                     extractedBy);
 
-                await _blobGcLock.WaitAsync(cancellationToken);
+                await using (FileStream fs = new(tempFile.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true))
+                {
+                    await _storage.UploadAsync(StorageContainerName, storagePath, fs, cancellationToken);
+                }
+
+                bool saved = false;
 
                 try
                 {
-                    bool uploaded = false;
-
-                    if (!await _storage.ExistsAsync(StorageContainerName, storagePath, cancellationToken))
-                    {
-                        await using FileStream fs = new(tempFile.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
-                        await _storage.UploadAsync(StorageContainerName, storagePath, fs, cancellationToken);
-                        uploaded = true;
-                    }
-
-                    if (!await _store.SaveLocalAttachmentStateAsync(rec, source, cancellationToken))
-                    {
-                        // The upstream file was replaced or removed while downloading; don't attach these bytes to the new metadata.
-                        if (uploaded)
-                        {
-                            await _storage.DeleteAsync(StorageContainerName, storagePath, cancellationToken);
-                        }
-
-                        return rec with { Status = LocalAttachmentStatus.NotArchived, StoragePath = null, LocalUrl = null, LastError = "Upstream attachment changed during download." };
-                    }
+                    saved = await _store.SaveLocalAttachmentStateAsync(rec, source, cancellationToken);
                 }
                 finally
                 {
-                    _blobGcLock.Release();
+                    if (!saved)
+                    {
+                        // The upstream file was replaced or removed while downloading (or the save failed); don't keep orphaned bytes.
+                        await _storage.DeleteAsync(StorageContainerName, storagePath, CancellationToken.None);
+                    }
+                }
+
+                if (!saved)
+                {
+                    return rec with { Status = LocalAttachmentStatus.NotArchived, StoragePath = null, LocalUrl = null, LastError = "Upstream attachment changed during download." };
                 }
 
                 return rec;
@@ -422,7 +374,6 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
                     download.SizeBytes > 0 ? download.SizeBytes : null,
                     download.ContentType,
                     null,
-                    pinned,
                     download.Error);
 
                 await _store.SaveLocalAttachmentStateAsync(failed, source, cancellationToken);
@@ -431,11 +382,11 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            var failed = new LocalAttachmentRecord(source.ContractId, source.AttachmentIndex, source.FileName, LocalAttachmentStatus.Failed, null, null, null, null, null, pinned, ex.Message);
+            var failed = new LocalAttachmentRecord(source.ContractId, source.AttachmentIndex, source.FileName, LocalAttachmentStatus.Failed, null, null, null, null, null, ex.Message);
             await _store.SaveLocalAttachmentStateAsync(failed, source, cancellationToken);
             return failed;
         }
     }
 }
 
-public sealed record LocalAttachmentRecord(long ContractId, int AttachmentIndex, string FileName, LocalAttachmentStatus Status, string? StoragePath, string? LocalUrl, long? SizeBytes, string? ContentType, DateTimeOffset? DownloadedAtUtc, bool Pinned, string? LastError, string? ExtractedText = null, string? ExtractedBy = null);
+public sealed record LocalAttachmentRecord(long ContractId, int AttachmentIndex, string FileName, LocalAttachmentStatus Status, string? StoragePath, string? LocalUrl, long? SizeBytes, string? ContentType, DateTimeOffset? DownloadedAtUtc, string? LastError, string? ExtractedText = null, string? ExtractedBy = null);

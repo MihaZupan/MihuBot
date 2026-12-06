@@ -122,7 +122,7 @@ public sealed class ContractRegistrySyncService : BackgroundService
 
                     IAsyncEnumerable<ParsedContractRecord> stream = ContractRegistryOfficialClient.StreamDumpRecordsAsync(tempFile.Path, manifest.Month, cancellationToken);
                     MonthSyncResult result = await _store.UpsertMonthWithSoftDeleteAsync(manifest.Month, manifest.ExpectedHash, stream, cancellationToken);
-                    await _attachmentService.DeleteUnreferencedBlobsAsync(result.DetachedStoragePaths, cancellationToken);
+                    await _attachmentService.DeleteBlobsAsync(result.DetachedStoragePaths, cancellationToken);
 
                     completed++;
                     _progress = $"Synced month {manifest.Month}: +{result.Inserted} new, ~{result.Updated} updated, {result.SoftDeleted} preserved deleted ({completed}/{pending.Count}).";

@@ -17,7 +17,7 @@ partial class ContractRegistryDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261206005333_InitialCreate";
+    public override string LastMigrationId => "20261206021810_SimplifyAttachmentStorage";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -121,12 +121,6 @@ partial class ContractRegistryDbContextModelSnapshot : ModelSnapshot
                     .HasColumnType("timestamp with time zone")
                     .HasColumnName("next_attempt_at");
 
-                b.Property<bool>("Pinned")
-                    .ValueGeneratedOnAdd()
-                    .HasColumnType("boolean")
-                    .HasDefaultValue(false)
-                    .HasColumnName("pinned");
-
                 b.Property<string>("StoragePath")
                     .HasColumnType("text")
                     .HasColumnName("storage_path");
@@ -140,9 +134,6 @@ partial class ContractRegistryDbContextModelSnapshot : ModelSnapshot
                 var index = b.HasIndex("ExtractedSearchVector");
 
                 NpgsqlIndexBuilderExtensions.HasMethod(index, "GIN");
-
-                b.HasIndex("StoragePath")
-                    .HasFilter("storage_path IS NOT NULL");
 
                 b.HasIndex("ContractId", "AttachmentIndex")
                     .HasFilter("content_embedding_pending");

@@ -35,11 +35,9 @@ public sealed class ContractRegistryDbContext(DbContextOptions<ContractRegistryD
 
         modelBuilder.Entity<CrAttachmentEntry>(entity =>
         {
-            entity.HasIndex(e => e.StoragePath).HasFilter("storage_path IS NOT NULL");
             entity.HasIndex(e => new { e.LocalStatus, e.ContractId }).HasFilter("local_status <> 0");
             entity.HasIndex(e => new { e.ContractId, e.AttachmentIndex }).HasFilter("content_embedding_pending");
             entity.Property(e => e.LocalStatus).HasDefaultValue(0);
-            entity.Property(e => e.Pinned).HasDefaultValue(false);
             entity.Property(e => e.AttemptCount).HasDefaultValue(0);
             entity.Property(e => e.ContentEmbeddingPending).HasDefaultValue(false);
             entity.Property(e => e.ContentEmbeddingChunks).HasDefaultValue(0);
@@ -286,9 +284,6 @@ public sealed class CrAttachmentEntry
 
     [Column("downloaded_at")]
     public DateTimeOffset? DownloadedAt { get; set; }
-
-    [Column("pinned")]
-    public bool Pinned { get; set; }
 
     [Column("last_error")]
     public string LastError { get; set; }
