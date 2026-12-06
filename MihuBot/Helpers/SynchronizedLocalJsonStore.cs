@@ -22,7 +22,7 @@ public sealed class SynchronizedLocalJsonStore<T>
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(jsonPath);
         _jsonPath = Path.GetFullPath(Path.IsPathRooted(jsonPath) ? jsonPath : Path.Combine(Constants.StateDirectory, jsonPath));
-        _replaceFile = replaceFile ?? ((source, destination) => File.Move(source, destination, overwrite: true));
+        _replaceFile = replaceFile ?? ReplaceFile;
         _init = init;
         string json;
 
@@ -198,5 +198,22 @@ public sealed class SynchronizedLocalJsonStore<T>
         }
 
         _previousJson = newJson;
+    }
+
+    private static void ReplaceFile(string source, string destination)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                File.Move(source, destination, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when (OperatingSystem.IsWindows() && attempt < 10 && ex is UnauthorizedAccessException or IOException)
+            {
+                // Antivirus/indexers can briefly open the just-replaced file without delete sharing.
+                Thread.Sleep(10 * attempt);
+            }
+        }
     }
 }
