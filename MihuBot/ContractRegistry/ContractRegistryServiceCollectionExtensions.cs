@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using MihuBot.Configuration;
 using MihuBot.ContractRegistry;
 using MihuBot.ContractRegistry.Extraction;
@@ -19,6 +20,9 @@ public static class ContractRegistryServiceCollectionExtensions
         services.AddPooledDbContextFactory<ContractRegistryDbContext>(options =>
         {
             options.UseNpgsql(configuration["ContractRegistry-PostgreSQL:ConnectionString"]);
+
+            // Contract search intentionally probes with an unordered LIMIT (see ContractRegistryStore.SearchAsync).
+            options.ConfigureWarnings(warnings => warnings.Ignore(CoreEventId.RowLimitingOperationWithoutOrderByWarning));
 
             if (!OperatingSystem.IsLinux())
             {

@@ -208,14 +208,47 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         // With a single source the database can skip to the page directly; merged sources need every candidate up to the page end.
         int dbSkip = sources.Length == 1 ? offset : 0;
         int dbTake = sources.Length == 1 ? pageSize + 1 : offset + pageSize + 1;
+        int appliedDbSkip = 0;
+        bool byRelevance = rankTsQuery is not null;
         var candidates = new List<SearchCandidate>();
         var queryPlans = new List<string>();
 
         foreach (IQueryable<CrContractEntry> source in sources)
         {
-            IQueryable<SearchCandidate> candidateQuery = SelectSortedCandidates(source, request.SortBy, rankTsQuery)
+            IQueryable<SearchCandidate> unsorted = SelectCandidates(source, request.SortBy, rankTsQuery);
+
+            if (tsQuery is not null)
+            {
+                // PostgreSQL can't estimate how many rows a prefix term matches and may assume a rare term is common, choosing to
+                // walk the sort index until it finds a page of matches - which scans the whole table if there are only a few.
+                // Probe without ORDER BY first: if the full match set is small, sort it here; only common terms use the sorted query.
+                IQueryable<SearchCandidate> probe = unsorted.Take(MaxInMemorySortMatches + 1);
+
+                // A misestimate could equally make the probe pick a sequential (or sort index) scan expecting to hit the LIMIT
+                // early, so force it to go through the GIN indexes via a bitmap scan.
+                await db.Database.ExecuteSqlRawAsync("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off", cancellationToken);
+
+                if (explain)
+                {
+                    queryPlans.Add(await ExplainAsync(db, probe, cancellationToken));
+                }
+
+                List<SearchCandidate> allMatches = await probe.ToListAsync(cancellationToken);
+
+                await db.Database.ExecuteSqlRawAsync("SET LOCAL enable_seqscan = on; SET LOCAL enable_indexscan = on", cancellationToken);
+
+                if (allMatches.Count <= MaxInMemorySortMatches)
+                {
+                    candidates.AddRange(allMatches);
+                    continue;
+                }
+            }
+
+            IQueryable<SearchCandidate> candidateQuery = SortCandidates(unsorted, request.SortBy, byRelevance)
                 .Skip(dbSkip)
                 .Take(dbTake);
+
+            appliedDbSkip = dbSkip;
 
             if (explain)
             {
@@ -236,8 +269,8 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             };
         }
 
-        long[] pageIds = [.. SortCandidates(candidates.DistinctBy(c => c.Id), request.SortBy, rankTsQuery is not null)
-            .Skip(offset - dbSkip)
+        long[] pageIds = [.. SortCandidates(candidates.DistinctBy(c => c.Id), request.SortBy, byRelevance)
+            .Skip(offset - appliedDbSkip)
             .Take(pageSize + 1)
             .Select(c => c.Id)];
 
@@ -294,6 +327,8 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         }
     }
 
+    private const int MaxInMemorySortMatches = 5_000;
+
     private sealed class SearchCandidate
     {
         public long Id { get; init; }
@@ -302,34 +337,44 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         public float Score { get; init; }
     }
 
-    private static IQueryable<SearchCandidate> SelectSortedCandidates(IQueryable<CrContractEntry> query, ContractSortOrder sortBy, string? rankTsQuery)
+    private static IQueryable<SearchCandidate> SelectCandidates(IQueryable<CrContractEntry> query, ContractSortOrder sortBy, string? rankTsQuery)
     {
         if (rankTsQuery is not null)
         {
-            return query
-                .Select(c => new SearchCandidate
-                {
-                    Id = c.Id,
-                    PublishedAt = c.PublishedAt,
-                    EffectiveValueCzk = c.EffectiveValueCzk,
-                    Score = c.SearchVector.RankCoverDensity(EF.Functions.ToTsQuery("simple", rankTsQuery)),
-                })
-                .OrderByDescending(c => c.Score)
-                .ThenByDescending(c => c.Id);
+            return query.Select(c => new SearchCandidate
+            {
+                Id = c.Id,
+                PublishedAt = c.PublishedAt,
+                EffectiveValueCzk = c.EffectiveValueCzk,
+                Score = c.SearchVector.RankCoverDensity(EF.Functions.ToTsQuery("simple", rankTsQuery)),
+            });
         }
 
-        // Contracts without a value are excluded so ORDER BY matches the (effective_value_czk DESC, id DESC) index.
-        IOrderedQueryable<CrContractEntry> ordered = sortBy switch
+        if (sortBy == ContractSortOrder.HighestValue)
         {
-            ContractSortOrder.HighestValue => query.Where(c => c.EffectiveValueCzk != null).OrderByDescending(c => c.EffectiveValueCzk).ThenByDescending(c => c.Id),
-            ContractSortOrder.Oldest => query.OrderBy(c => c.PublishedAt).ThenBy(c => c.Id),
-            _ => query.OrderByDescending(c => c.PublishedAt).ThenByDescending(c => c.Id),
-        };
+            // Contracts without a value are excluded so ORDER BY matches the (effective_value_czk DESC, id DESC) index.
+            query = query.Where(c => c.EffectiveValueCzk != null);
+        }
 
-        return ordered.Select(c => new SearchCandidate { Id = c.Id, PublishedAt = c.PublishedAt, EffectiveValueCzk = c.EffectiveValueCzk });
+        return query.Select(c => new SearchCandidate { Id = c.Id, PublishedAt = c.PublishedAt, EffectiveValueCzk = c.EffectiveValueCzk });
     }
 
-    // Mirrors the database ordering in SelectSortedCandidates, including PostgreSQL's default of sorting NULLs as the largest value.
+    private static IQueryable<SearchCandidate> SortCandidates(IQueryable<SearchCandidate> candidates, ContractSortOrder sortBy, bool byRelevance)
+    {
+        if (byRelevance)
+        {
+            return candidates.OrderByDescending(c => c.Score).ThenByDescending(c => c.Id);
+        }
+
+        return sortBy switch
+        {
+            ContractSortOrder.HighestValue => candidates.OrderByDescending(c => c.EffectiveValueCzk).ThenByDescending(c => c.Id),
+            ContractSortOrder.Oldest => candidates.OrderBy(c => c.PublishedAt).ThenBy(c => c.Id),
+            _ => candidates.OrderByDescending(c => c.PublishedAt).ThenByDescending(c => c.Id),
+        };
+    }
+
+    // Mirrors the database ordering above, including PostgreSQL's default of sorting NULLs as the largest value.
     private static IEnumerable<SearchCandidate> SortCandidates(IEnumerable<SearchCandidate> candidates, ContractSortOrder sortBy, bool byRelevance)
     {
         if (byRelevance)
