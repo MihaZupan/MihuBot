@@ -824,6 +824,15 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         await db.SaveChangesAsync(cancellationToken);
     }
 
+    // VACUUM can't run inside a transaction, so it has to be issued on its own after imports complete.
+    public async Task VacuumAsync(CancellationToken cancellationToken)
+    {
+        await using ContractRegistryDbContext db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        db.Database.SetCommandTimeout(TimeSpan.FromHours(2));
+
+        await db.Database.ExecuteSqlRawAsync("VACUUM (ANALYZE) cr_contracts, cr_parties, cr_attachments", cancellationToken);
+    }
+
     public async Task<IReadOnlyDictionary<int, string?>> GetImportedMonthHashesAsync(CancellationToken cancellationToken)
     {
         await using ContractRegistryDbContext db = await dbFactory.CreateDbContextAsync(cancellationToken);

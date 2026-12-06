@@ -108,7 +108,7 @@ public sealed class ContractRegistrySyncService : BackgroundService
                 if (_serviceConfiguration.PauseContractRegistrySync)
                 {
                     _progress = $"Paused after {completed}/{pending.Count} months.";
-                    return;
+                    break;
                 }
 
                 _progress = $"Downloading month {manifest.Month} ({completed + 1}/{pending.Count}, {manifest.ExpectedBytes / (1024 * 1024):N1} MB)...";
@@ -135,6 +135,11 @@ public sealed class ContractRegistrySyncService : BackgroundService
                     _logger.LogWarning(ex, "ContractRegistry month {Month} sync failed", manifest.Month);
                 }
             }
+
+            if (completed > 0)
+            {
+                await VacuumAsync(cancellationToken);
+            }
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -145,6 +150,24 @@ public sealed class ContractRegistrySyncService : BackgroundService
         {
             _isRunning = false;
             _syncLock.Release();
+        }
+    }
+
+    // Large imports leave dead rows and unmerged full-text index entries behind, which slow down searches until cleaned up.
+    private async Task VacuumAsync(CancellationToken cancellationToken)
+    {
+        string? previousProgress = _progress;
+        _progress = "Vacuuming the database after import...";
+
+        try
+        {
+            await _store.VacuumAsync(cancellationToken);
+            _progress = previousProgress;
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            _progress = previousProgress;
+            _logger.LogWarning(ex, "ContractRegistry post-sync vacuum failed");
         }
     }
 }
