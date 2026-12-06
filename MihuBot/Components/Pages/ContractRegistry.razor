@@ -78,7 +78,7 @@
                         }
                         @if (!string.IsNullOrEmpty(_selectedDetail.Summary.ContractId))
                         {
-                            <a class="btn btn-sm btn-outline-info" href="@SearchUrlWith(r => r.ContractId = _selectedDetail.Summary.ContractId)">All versions (@_selectedDetail.AllVersions.Count)</a>
+                            <a class="btn btn-sm btn-outline-info" href="@SearchUrlWith(r => { r.ContractId = _selectedDetail.Summary.ContractId; r.VersionFilter = ContractVersionFilter.Any; })">All versions (@_selectedDetail.AllVersions.Count)</a>
                         }
                         <a class="btn btn-sm btn-outline-secondary" href="@($"data:application/json;charset=utf-8,{Uri.EscapeDataString(_selectedDetail.RawMetadataJson)}")" download="@($"contract-{_selectedDetail.Summary.Id}.json")">Download JSON</a>
                     </div>
@@ -1036,7 +1036,7 @@
         Add("contractId", request.ContractId);
         Add("versionId", request.VersionId);
         Add("reference", request.Reference);
-        Add("version", request.VersionFilter != ContractVersionFilter.Any ? request.VersionFilter.ToString() : null);
+        Add("version", request.VersionFilter != ContractVersionFilter.Current ? request.VersionFilter.ToString() : null);
         Add("upstream", request.UpstreamFilter != ContractUpstreamFilter.Any ? request.UpstreamFilter.ToString() : null);
         Add("attachments", request.AttachmentFilter != ContractAttachmentFilter.Any ? request.AttachmentFilter.ToString() : null);
         Add("rule", request.RuleId);
@@ -1063,7 +1063,7 @@
         ContractId = GetQueryValue(query, "contractId"),
         VersionId = GetQueryValue(query, "versionId"),
         Reference = GetQueryValue(query, "reference"),
-        VersionFilter = ParseEnum(GetQueryValue(query, "version"), ContractVersionFilter.Any),
+        VersionFilter = ParseEnum(GetQueryValue(query, "version"), ContractVersionFilter.Current),
         UpstreamFilter = ParseEnum(GetQueryValue(query, "upstream"), ContractUpstreamFilter.Any),
         AttachmentFilter = ParseEnum(GetQueryValue(query, "attachments"), ContractAttachmentFilter.Any),
         RuleId = GetQueryValue(query, "rule"),
@@ -1082,7 +1082,7 @@
         !string.IsNullOrWhiteSpace(request.Party) || !string.IsNullOrWhiteSpace(request.PartyIco) ||
         request.PublishedFrom.HasValue || request.PublishedTo.HasValue || request.MinValueCzk.HasValue || request.MaxValueCzk.HasValue ||
         !string.IsNullOrWhiteSpace(request.ContractId) || !string.IsNullOrWhiteSpace(request.VersionId) || !string.IsNullOrWhiteSpace(request.Reference) ||
-        request.VersionFilter != ContractVersionFilter.Any || request.UpstreamFilter != ContractUpstreamFilter.Any ||
+        request.VersionFilter != ContractVersionFilter.Current || request.UpstreamFilter != ContractUpstreamFilter.Any ||
         request.AttachmentFilter != ContractAttachmentFilter.Any || request.SortBy != ContractSortOrder.Newest;
 
     private async Task LoadDetailAsync(long contractId)

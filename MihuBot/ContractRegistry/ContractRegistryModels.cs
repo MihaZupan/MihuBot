@@ -165,7 +165,7 @@ public sealed class ContractSearchRequest
     public string? ContractId { get; set; }
     public string? VersionId { get; set; }
     public string? Reference { get; set; }
-    public ContractVersionFilter VersionFilter { get; set; } = ContractVersionFilter.Any;
+    public ContractVersionFilter VersionFilter { get; set; } = ContractVersionFilter.Current;
     public ContractUpstreamFilter UpstreamFilter { get; set; } = ContractUpstreamFilter.Any;
     public ContractAttachmentFilter AttachmentFilter { get; set; } = ContractAttachmentFilter.Any;
     public string? RuleId { get; set; }
