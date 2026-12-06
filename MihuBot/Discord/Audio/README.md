@@ -152,7 +152,8 @@ audio-clarification fallback below; multi-step tool requests use text search onl
 Both paths prefer audio-focused uploads over music videos with added dialogue,
 effects, or intros unless a music video is requested or no suitable audio upload exists.
 When matching fails or the names appear garbled, one complete same-speaker clip
-of at most 20 seconds can be sent to `gpt-audio-1.5` for written name clarification.
+of at most 20 seconds can be sent to the `gpt-transcribe` deployment for a second transcription,
+using the search candidates as a spelling hint.
 The existing text model interprets that evidence and gets another bounded
 search-and-selection attempt with the clarified names.
 Uncertain audio, failed matching, incomplete/oversized clips,

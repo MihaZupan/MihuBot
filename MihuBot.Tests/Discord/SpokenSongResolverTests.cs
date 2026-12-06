@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.AI;
 using MihuBot.Discord.Audio;
 using MihuBot.Helpers.AI;
@@ -509,26 +510,29 @@ public sealed class SpokenSongResolverTests
     }
 
     [Fact]
-    public async Task AudioSdkRequestUsesWavTextOutputAndNoStoredResponse()
+    public async Task AudioClarificationUploadsWavToTheTranscriptionDeployment()
     {
         byte[] wav = Assert.IsType<SpokenAudioClip>(QueueCommand().AudioClip).ToWav();
         using var http = new HttpClient(new TestHttpHandler(async (request, token) =>
         {
-            using var data = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
-            JsonElement root = data.RootElement;
-            Assert.Equal(OpenAIService.DefaultAudioModel, root.GetProperty("model").GetString());
-            Assert.False(root.GetProperty("store").GetBoolean());
-            Assert.Equal("text", Assert.Single(root.GetProperty("modalities").EnumerateArray()).GetString());
-            JsonElement parts = root.GetProperty("messages")[1].GetProperty("content");
-            JsonElement audio = parts.EnumerateArray().Single(part => part.GetProperty("type").GetString() == "input_audio").GetProperty("input_audio");
-            Assert.Equal("wav", audio.GetProperty("format").GetString());
-            Assert.Equal(wav, Convert.FromBase64String(audio.GetProperty("data").GetString()!));
+            Assert.EndsWith("/openai/v1/audio/transcriptions", request.RequestUri!.AbsolutePath, StringComparison.Ordinal);
+            string boundary = request.Content!.Headers.ContentType!.Parameters.Single(p => p.Name == "boundary").Value!.Trim('"');
+            var reader = new MultipartReader(boundary, await request.Content.ReadAsStreamAsync(token));
+            Dictionary<string, byte[]> parts = [];
+
+            while (await reader.ReadNextSectionAsync(token) is { } section)
+            {
+                using var buffer = new MemoryStream();
+                await section.Body.CopyToAsync(buffer, token);
+                parts.Add(section.GetContentDispositionHeader()!.Name.Value!.Trim('"'), buffer.ToArray());
+            }
+
+            Assert.Equal(OpenAIService.TranscriptionModel, Encoding.UTF8.GetString(parts["model"]));
+            Assert.Contains("Darude - Topic", Encoding.UTF8.GetString(parts["prompt"]), StringComparison.Ordinal);
+            Assert.Equal(wav, parts["file"]);
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new StringContent("""
-                    {"id":"chat_test","object":"chat.completion","created":1,"model":"gpt-audio-1.5",
-                     "choices":[{"index":0,"message":{"role":"assistant","content":"Darude, Sandstorm."},"finish_reason":"stop"}]}
-                    """, Encoding.UTF8, "application/json")
+                Content = new StringContent("""{"text":"Darude, Sandstorm."}""", Encoding.UTF8, "application/json")
             };
         }));
         var client = new OpenAI.OpenAIClient(new ApiKeyCredential("test-key"), new OpenAI.OpenAIClientOptions
@@ -536,11 +540,12 @@ public sealed class SpokenSongResolverTests
             Endpoint = new Uri("https://test.openai.azure.com/openai/v1/"),
             Transport = new HttpClientPipelineTransport(http),
             ClientLoggingOptions = new() { EnableMessageContentLogging = false }
-        }).GetChatClient(OpenAIService.DefaultAudioModel);
+        }).GetAudioClient(OpenAIService.TranscriptionModel);
 
-        string evidence = await SpokenSongResolver.HearAsync(client, "MihuBot play Darood", [], wav, CancellationToken.None);
+        string evidence = await SpokenSongResolver.HearAsync(client, [Video("Sandstorm", "Darude - Topic")], wav, CancellationToken.None);
 
         Assert.Equal("Darude, Sandstorm.", evidence);
+
     }
 
     [Fact]
@@ -555,16 +560,14 @@ public sealed class SpokenSongResolverTests
         {
             Endpoint = new Uri("https://test.openai.azure.com/openai/v1/"),
             Transport = new HttpClientPipelineTransport(http)
-        }).GetChatClient(OpenAIService.DefaultAudioModel);
+        }).GetAudioClient(OpenAIService.TranscriptionModel);
 
         HttpRequestException error = await Assert.ThrowsAsync<HttpRequestException>(() =>
-            SpokenSongResolver.HearAsync(client, "MihuBot play song", [],
-                Assert.IsType<SpokenAudioClip>(QueueCommand().AudioClip).ToWav(), CancellationToken.None));
+            SpokenSongResolver.HearAsync(client, [], Assert.IsType<SpokenAudioClip>(QueueCommand().AudioClip).ToWav(), CancellationToken.None));
 
         Assert.Contains("400", error.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("sensitive-audio-payload", error.ToString(), StringComparison.Ordinal);
     }
-
     private static SpokenAudioCommand QueueCommand(bool expired = false)
     {
         SpeechSegment segment = Segment(0, 16_000, 0.25f);

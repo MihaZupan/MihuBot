@@ -148,7 +148,7 @@ debug channel (see `MihuBot/Configuration/OptionalFeatures.cs`):
 | `Telemetry:Endpoint` | OTLP/HTTP trace and metric export |
 | `AzureOpenAI:Key` | Personal embeddings at `mihubotai8467177614` |
 | `AzureOpenAI:Key2` | Personal endpoint at `mihaz-m30zd4gd-eastus` (no deployments currently use it) |
-| `AzureOpenAI:Key3` | Personal chat, image generation, and song-audio clarification at `mizup-mud33obs-swedencentral` |
+| `AzureOpenAI:Key3` | Personal chat, image generation, and song-audio transcription at `mizup-mud33obs-swedencentral` |
 | `AzureStorage:ConnectionString` | Archiving Discord attachments to blob storage (files stay on disk) |
 | `AzureStorage:ConnectionString-RuntimeUtils` | Fuzzing coverage reports and jitdiff extra assemblies |
 | `GitHub:Token` | All GitHub API access: runtime-utils jobs and their API/pages, data ingestion, notifications, self-update, `!runtimeutils` |

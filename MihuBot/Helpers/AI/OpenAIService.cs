@@ -20,7 +20,7 @@ public sealed record ModelInfo(
 public sealed class OpenAIService
 {
     public const string DefaultModel = "gpt-6-luna";
-    public const string DefaultAudioModel = "gpt-audio-1.5";
+    public const string TranscriptionModel = "gpt-transcribe";
 
     // Standard USD rates, https://developers.openai.com/api/docs/pricing (2026-09-29).
     // Estimates, not Azure region/deployment-specific billing rates. Above LongContextThreshold,
@@ -50,7 +50,7 @@ public sealed class OpenAIService
         AddClient(OptionalFeatures.AzureOpenAI, "mihubotai8467177614", ["text-embedding-3-small", "text-embedding-3-large"]);
         AddClient(OptionalFeatures.AzureOpenAI2, "mihaz-m30zd4gd-eastus", []);
         AddClient(OptionalFeatures.AzureOpenAI3, "mizup-mud33obs-swedencentral",
-            [DefaultModel, "gpt-6.2-sol", "gpt-6.2-astra", DefaultAudioModel, "gpt-image-2.5-flare", "gpt-image-2.5-sunburst"]);
+            [DefaultModel, "gpt-6.2-sol", "gpt-6.2-astra", TranscriptionModel, "gpt-image-2.5-flare", "gpt-image-2.5-sunburst"]);
 
         void AddClient(OptionalFeature feature, string resourceName, string[] deployments)
         {
@@ -111,8 +111,8 @@ public sealed class OpenAIService
     }
 
     // Audio must bypass LoggingChatClient, which serializes request payloads.
-    public OpenAI.Chat.ChatClient GetAudioChatClient() =>
-        GetClient(DefaultAudioModel).GetChatClient(DefaultAudioModel);
+    public OpenAI.Audio.AudioClient GetTranscriptionClient() =>
+        GetClient(TranscriptionModel).GetAudioClient(TranscriptionModel);
 
     public IChatClient GetResponsesChat(ulong? context)
     {

@@ -157,25 +157,25 @@ public sealed class OpenAIServiceTests
     }
 
     [Fact]
-    public void GetAudioChatClient_UsesThePersonalAudioDeploymentWithoutAChatLoggingWrapper()
+    public void GetTranscriptionClient_UsesThePersonalTranscriptionDeployment()
     {
         OpenAIService service = CreateService("Key3");
-        OpenAI.Chat.ChatClient client = service.GetAudioChatClient();
+        OpenAI.Audio.AudioClient client = service.GetTranscriptionClient();
 
 #pragma warning disable OPENAI001
-        Assert.Equal(OpenAIService.DefaultAudioModel, client.Model);
+        Assert.Equal(OpenAIService.TranscriptionModel, client.Model);
         Assert.Equal(Personal3, client.Endpoint.Host);
         Assert.Equal("/openai/v1/", client.Endpoint.AbsolutePath);
 #pragma warning restore OPENAI001
     }
 
     [Fact]
-    public void GetAudioChatClient_DoesNotRouteVoiceToEmbeddingsEndpoint()
+    public void GetTranscriptionClient_DoesNotRouteVoiceToEmbeddingsEndpoint()
     {
         OpenAIService service = CreateService();
 
-        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() => service.GetAudioChatClient());
-        Assert.Contains(OpenAIService.DefaultAudioModel, error.Message, StringComparison.Ordinal);
+        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() => service.GetTranscriptionClient());
+        Assert.Contains(OpenAIService.TranscriptionModel, error.Message, StringComparison.Ordinal);
     }
 
     private static void AssertChat(IChatClient client, string deployment, string host)
