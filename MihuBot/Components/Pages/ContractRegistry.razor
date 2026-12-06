@@ -39,10 +39,13 @@
                 </div>
             }
         </div>
-        <div class="btn-group" role="group" aria-label="Registry sections">
-            <a class="btn @(_activeTab == "search" ? "btn-primary" : "btn-outline-secondary")" href="@BuildUrl(null, _applied)">Search</a>
-            <a class="btn @(_activeTab == "rules" ? "btn-primary" : "btn-outline-secondary")" href="@BuildUrl(null, _applied, rulesTab: true)">Retention &amp; Sync (@_rules.Count)</a>
-        </div>
+        @if (_canManage)
+        {
+            <div class="btn-group" role="group" aria-label="Registry sections">
+                <a class="btn @(_activeTab == "search" ? "btn-primary" : "btn-outline-secondary")" href="@BuildUrl(null, _applied)">Search</a>
+                <a class="btn @(_activeTab == "rules" ? "btn-primary" : "btn-outline-secondary")" href="@BuildUrl(null, _applied, rulesTab: true)">Retention &amp; Sync (@_rules.Count)</a>
+            </div>
+        }
     </div>
 
     @if (!string.IsNullOrEmpty(_errorMessage))
@@ -68,7 +71,10 @@
             <div class="cr-detail-panel card bg-dark border-secondary mb-3">
                 <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
                     <div class="d-flex align-items-center gap-2">
-                        <a class="btn btn-sm btn-outline-light" href="@BuildUrl(null, _applied)">← Back to results</a>
+                        @if (BuildUrl(null, _applied) is var resultsUrl && resultsUrl != BasePath)
+                        {
+                            <a class="btn btn-sm btn-outline-light" href="@resultsUrl">← Back to results</a>
+                        }
                         <h2 class="h5 mb-0">@(_selectedDetail.Summary.Subject ?? "(No subject)")</h2>
                     </div>
                     <div class="d-flex flex-wrap gap-2">
@@ -705,22 +711,6 @@
                         }
                     </div>
                 </div>
-
-                @if (_canManage)
-                {
-                    <div class="card bg-dark border-secondary">
-                        <div class="card-header">Quick Presets (Czech Law Enforcement &amp; Justice)</div>
-                        <div class="card-body">
-                            <p class="small text-muted">Add a preset subset rule to retain attachments and/or embeddings locally for these institutions.</p>
-                            <div class="d-flex flex-wrap gap-2">
-                                @foreach (RetentionRule preset in RetentionRuleMatcher.GetBuiltInPresets())
-                                {
-                                    <button type="button" @key="preset.Id" class="btn btn-sm btn-outline-info" @onclick="() => AddPresetAsync(preset.Id)">+ @preset.Name</button>
-                                }
-                            </div>
-                        </div>
-                    </div>
-                }
             </div>
 
             <div class="col-lg-7">
@@ -729,7 +719,7 @@
                     <div class="card-body">
                         @if (_rules.Count == 0)
                         {
-                            <p class="text-muted mb-0">No retention rules configured yet. Add a preset or create a custom rule below to selectively download attachments and generate embeddings.</p>
+                            <p class="text-muted mb-0">No retention rules configured yet. Create a rule below to selectively download attachments and generate embeddings.</p>
                         }
                         else
                         {
@@ -949,7 +939,7 @@
         long? detailId = long.TryParse(path.AsSpan(BasePath.Length).TrimStart('/'), NumberStyles.None, CultureInfo.InvariantCulture, out long id) ? id : null;
         Dictionary<string, StringValues> query = QueryHelpers.ParseQuery(uri.Query);
 
-        _activeTab = string.Equals(GetQueryValue(query, "tab"), "rules", StringComparison.OrdinalIgnoreCase) ? "rules" : "search";
+        _activeTab = _canManage && string.Equals(GetQueryValue(query, "tab"), "rules", StringComparison.OrdinalIgnoreCase) ? "rules" : "search";
         _applied = ParseSearchRequest(query);
 
         if (!_canManage)
@@ -1259,13 +1249,6 @@
         int removed = await Registry.PruneUnmatchedAttachmentsAsync(CancellationToken.None);
         _noticeMessage = $"Pruned {removed} attachments that no longer match active rules.";
         await RefreshStatusAsync();
-    }
-
-    private async Task AddPresetAsync(string presetId)
-    {
-        await Registry.AddPresetRuleAsync(presetId);
-        _rules = Registry.GetRetentionRules();
-        _noticeMessage = "Preset retention rule added.";
     }
 
     private async Task ToggleRuleAsync(RetentionRule rule)

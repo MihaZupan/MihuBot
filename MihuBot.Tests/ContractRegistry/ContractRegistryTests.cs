@@ -170,9 +170,13 @@ public sealed class ContractRegistryTests : IDisposable
     }
 
     [Fact]
-    public void RetentionRuleMatcher_MatchesPresetsAndCustomCriteria()
+    public void RetentionRuleMatcher_MatchesRuleCriteria()
     {
-        IReadOnlyList<RetentionRule> presets = RetentionRuleMatcher.GetBuiltInPresets();
+        RetentionRule[] rules =
+        [
+            new RetentionRule { Name = "Policie ČR", PublisherIcos = ["75151472"] },
+            new RetentionRule { Name = "Vězeňská služba ČR", PublisherNameContains = ["vezenska sluzba"] },
+        ];
 
         var policeContract = new ContractSummary
         {
@@ -207,9 +211,9 @@ public sealed class ContractRegistryTests : IDisposable
             ValueWithVatCzk = 900_000m,
         };
 
-        Assert.Contains("Policie ČR", RetentionRuleMatcher.GetMatchingRuleNames(presets, policeContract));
-        Assert.Contains("Vězeňská služba ČR", RetentionRuleMatcher.GetMatchingRuleNames(presets, prisonContract));
-        Assert.Empty(RetentionRuleMatcher.GetMatchingRuleNames(presets, hospitalContract));
+        Assert.Equal(["Policie ČR"], RetentionRuleMatcher.GetMatchingRuleNames(rules, policeContract));
+        Assert.Equal(["Vězeňská služba ČR"], RetentionRuleMatcher.GetMatchingRuleNames(rules, prisonContract));
+        Assert.Empty(RetentionRuleMatcher.GetMatchingRuleNames(rules, hospitalContract));
 
         var valueRule = new RetentionRule
         {

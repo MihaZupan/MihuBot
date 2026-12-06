@@ -86,19 +86,6 @@ public sealed class ContractRegistryRetentionStore
         }
     }
 
-    public async Task AddPresetAsync(string presetId)
-    {
-        RetentionRule? preset = RetentionRuleMatcher.GetBuiltInPresets()
-            .FirstOrDefault(p => string.Equals(p.Id, presetId, StringComparison.Ordinal));
-
-        if (preset is null)
-        {
-            return;
-        }
-
-        await SaveRuleAsync(Clone(preset));
-    }
-
     private static RetentionRule Normalize(RetentionRule r) => new()
     {
         Id = r.Id.Trim(),

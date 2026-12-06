@@ -176,12 +176,6 @@ public sealed class ContractRegistryService
         await _cache.RemoveByTagAsync(SearchCacheTag);
     }
 
-    public async Task AddPresetRuleAsync(string presetId)
-    {
-        await _retentionStore.AddPresetAsync(presetId);
-        await _cache.RemoveByTagAsync(SearchCacheTag);
-    }
-
     public Task<bool> TriggerMetadataSyncAsync(CancellationToken cancellationToken) => _syncService.TriggerManualSyncAsync(cancellationToken);
 
     public bool TriggerAttachmentSync() => _attachmentService.TriggerManualAttachmentSync();
