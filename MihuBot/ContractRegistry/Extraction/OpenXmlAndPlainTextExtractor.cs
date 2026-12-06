@@ -65,7 +65,7 @@ public sealed partial class OpenXmlAndPlainTextExtractor : IContractAttachmentTe
                 ExtractorName = Name,
                 Success = false,
                 ElapsedMs = sw.ElapsedMilliseconds,
-                Error = ex.Message,
+                Error = ex.GetFullMessage(),
             };
         }
     }

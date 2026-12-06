@@ -239,11 +239,11 @@
                                                     }
                                                     else if (att.LocalStatus == LocalAttachmentStatus.Failed)
                                                     {
-                                                        <span class="badge bg-danger" title="@att.LastError">Failed (will retry)</span>
+                                                        <span class="badge bg-danger" title="@(_canManage ? att.LastError : null)">Failed (will retry)</span>
                                                     }
                                                     else if (att.LocalStatus == LocalAttachmentStatus.FailedPermanently)
                                                     {
-                                                        <span class="badge bg-danger" title="@att.LastError">Failed</span>
+                                                        <span class="badge bg-danger" title="@(_canManage ? att.LastError : null)">Failed</span>
                                                     }
                                                     else
                                                     {

@@ -71,7 +71,7 @@ public sealed class AzureDocumentIntelligenceExtractor : IContractAttachmentText
                 ExtractorName = Name,
                 Success = false,
                 ElapsedMs = sw.ElapsedMilliseconds,
-                Error = ex.Message,
+                Error = ex.GetFullMessage(),
             };
         }
     }

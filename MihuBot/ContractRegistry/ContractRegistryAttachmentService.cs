@@ -167,7 +167,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            _lastSyncError = ex.Message;
+            _lastSyncError = ex.GetFullMessage();
             _logger.LogWarning(ex, "ContractRegistry attachment sync failed");
         }
         finally
@@ -382,7 +382,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            var failed = new LocalAttachmentRecord(source.ContractId, source.AttachmentIndex, source.FileName, LocalAttachmentStatus.Failed, null, null, null, null, null, ex.Message);
+            var failed = new LocalAttachmentRecord(source.ContractId, source.AttachmentIndex, source.FileName, LocalAttachmentStatus.Failed, null, null, null, null, null, ex.GetFullMessage());
             await _store.SaveLocalAttachmentStateAsync(failed, source, cancellationToken);
             return failed;
         }

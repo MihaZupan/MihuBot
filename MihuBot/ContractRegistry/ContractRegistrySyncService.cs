@@ -131,7 +131,7 @@ public sealed class ContractRegistrySyncService : BackgroundService
                 }
                 catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                 {
-                    _lastError = $"Month {manifest.Month} failed: {ex.Message}";
+                    _lastError = $"Month {manifest.Month} failed: {ex.GetFullMessage()}";
                     _logger.LogWarning(ex, "ContractRegistry month {Month} sync failed", manifest.Month);
                 }
             }
@@ -143,7 +143,7 @@ public sealed class ContractRegistrySyncService : BackgroundService
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            _lastError = ex.Message;
+            _lastError = ex.GetFullMessage();
             _logger.LogError(ex, "ContractRegistry sync iteration failed");
         }
         finally

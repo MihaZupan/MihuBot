@@ -76,7 +76,7 @@ public sealed class PdfPigTextExtractor : IContractAttachmentTextExtractor
                     Success = false,
                     NeedsOcrFallback = true,
                     ElapsedMs = sw.ElapsedMilliseconds,
-                    Error = ex.Message,
+                    Error = ex.GetFullMessage(),
                 };
             }
         }, cancellationToken);

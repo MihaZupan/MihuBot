@@ -113,7 +113,7 @@ public sealed class TesseractOcrTextExtractor : IContractAttachmentTextExtractor
                 ExtractorName = Name,
                 Success = false,
                 ElapsedMs = sw.ElapsedMilliseconds,
-                Error = ex.Message,
+                Error = ex.GetFullMessage(),
             };
         }
         finally
