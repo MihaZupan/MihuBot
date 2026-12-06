@@ -820,6 +820,10 @@
                                     <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_newRuleName" placeholder="e.g. Municipal Police" />
                                 </div>
                                 <div class="col-md-6">
+                                    <label class="form-label small text-muted mb-1">Subject keywords (comma-separated)</label>
+                                    <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_newRuleSubjectKeywords" placeholder="zbrane, odposlech" />
+                                </div>
+                                <div class="col-md-6">
                                     <label class="form-label small text-muted mb-1">Publisher IČOs (comma-separated)</label>
                                     <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_newRulePubIcos" placeholder="00007064, 00212423" />
                                 </div>
@@ -834,10 +838,6 @@
                                 <div class="col-md-6">
                                     <label class="form-label small text-muted mb-1">Party keywords (comma-separated)</label>
                                     <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_newRulePartyKeywords" placeholder="policie, vezenska sluzba" />
-                                </div>
-                                <div class="col-md-6">
-                                    <label class="form-label small text-muted mb-1">Subject keywords (comma-separated)</label>
-                                    <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_newRuleSubjectKeywords" placeholder="zbrane, odposlech" />
                                 </div>
                                 <div class="col-md-4">
                                     <label class="form-label small text-muted mb-1">Min value (CZK)</label>
