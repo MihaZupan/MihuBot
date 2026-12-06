@@ -828,6 +828,14 @@
                                     <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_newRulePubKeywords" placeholder="policie, vezenska sluzba" />
                                 </div>
                                 <div class="col-md-6">
+                                    <label class="form-label small text-muted mb-1">Party IČOs (comma-separated)</label>
+                                    <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_newRulePartyIcos" placeholder="00007064, 00212423" />
+                                </div>
+                                <div class="col-md-6">
+                                    <label class="form-label small text-muted mb-1">Party keywords (comma-separated)</label>
+                                    <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_newRulePartyKeywords" placeholder="policie, vezenska sluzba" />
+                                </div>
+                                <div class="col-md-6">
                                     <label class="form-label small text-muted mb-1">Subject keywords (comma-separated)</label>
                                     <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary" @bind="_newRuleSubjectKeywords" placeholder="zbrane, odposlech" />
                                 </div>
@@ -901,6 +909,8 @@
     private string _newRuleName = string.Empty;
     private string _newRulePubIcos = string.Empty;
     private string _newRulePubKeywords = string.Empty;
+    private string _newRulePartyIcos = string.Empty;
+    private string _newRulePartyKeywords = string.Empty;
     private string _newRuleSubjectKeywords = string.Empty;
     private decimal? _newRuleMinValue;
     private DateOnly? _newRulePublishedAfter;
@@ -1305,6 +1315,8 @@
             Enabled = true,
             PublisherIcos = SplitCsv(_newRulePubIcos),
             PublisherNameContains = SplitCsv(_newRulePubKeywords),
+            PartyIcos = SplitCsv(_newRulePartyIcos),
+            PartyNameContains = SplitCsv(_newRulePartyKeywords),
             SubjectContains = SplitCsv(_newRuleSubjectKeywords),
             MinValueCzk = _newRuleMinValue,
             PublishedAfter = _newRulePublishedAfter,
@@ -1324,6 +1336,8 @@
         _newRuleName = string.Empty;
         _newRulePubIcos = string.Empty;
         _newRulePubKeywords = string.Empty;
+        _newRulePartyIcos = string.Empty;
+        _newRulePartyKeywords = string.Empty;
         _newRuleSubjectKeywords = string.Empty;
         _newRuleMinValue = null;
         _newRulePublishedAfter = null;
