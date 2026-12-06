@@ -385,7 +385,15 @@
                         </div>
                         <div class="col-md-3 d-flex gap-2">
                             <button type="button" class="btn btn-primary flex-grow-1" disabled="@_isLoading" @onclick="SearchFromFormAsync">
-                                @(_isLoading ? "Searching..." : "Search")
+                                @if (_isLoading)
+                                {
+                                    <span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span>
+                                    <span>Searching...</span>
+                                }
+                                else
+                                {
+                                    <span>Search</span>
+                                }
                             </button>
                             <button type="button" class="btn btn-outline-secondary" @onclick="() => _showAdvancedFilters = !_showAdvancedFilters">
                                 @(_showAdvancedFilters ? "Hide filters" : "Filters")
@@ -493,25 +501,43 @@
                 </div>
             </div>
 
+            @if (_isLoading && _response is null)
+            {
+                <div class="d-flex align-items-center gap-2 my-4 text-muted" role="status">
+                    <span class="spinner-border spinner-border-sm" aria-hidden="true"></span>
+                    <span>Searching...</span>
+                </div>
+            }
+
             @if (_response is not null)
             {
                 <div class="d-flex justify-content-between align-items-center mb-2 small text-muted">
-                    <span>
-                        Showing @_response.Entries.Count results (page @_applied.Page) in @_response.ElapsedMs ms via @_response.SearchModeUsed
-                    </span>
+                    @if (_isLoading)
+                    {
+                        <span class="d-flex align-items-center gap-2" role="status">
+                            <span class="spinner-border spinner-border-sm" aria-hidden="true"></span>
+                            <span>Searching...</span>
+                        </span>
+                    }
+                    else
+                    {
+                        <span>
+                            Showing @_response.Entries.Count results (page @_applied.Page) in @_response.ElapsedMs ms via @_response.SearchModeUsed
+                        </span>
+                    }
                     <div class="btn-group btn-group-sm">
                         <button type="button" class="btn btn-outline-secondary" disabled="@(_applied.Page <= 1 || _isLoading)" @onclick="() => GoToPage(_applied.Page - 1)">← Previous</button>
-                        <button type="button" class="btn btn-outline-secondary" disabled="@(!_response.HasMore || _isLoading)" @onclick="() => GoToPage(_applied.Page + 1)">Next →</button>
+                        <button type="button" class="btn btn-outline-secondary" disabled="@(!_response.HasMore || _isLoading || (!_canManage && _applied.Page >= MaxNonAdminPage))" @onclick="() => GoToPage(_applied.Page + 1)">Next →</button>
                     </div>
                 </div>
 
                 @if (_response.Entries.Count == 0)
                 {
-                    <div class="alert alert-secondary">No matching contracts found in the local mirror.</div>
+                    <div class="alert alert-secondary @(_isLoading ? "opacity-50" : null)">No matching contracts found in the local mirror.</div>
                 }
                 else
                 {
-                    <div class="table-responsive">
+                    <div class="table-responsive @(_isLoading ? "opacity-50 pe-none" : null)" aria-busy="@(_isLoading ? "true" : "false")">
                         <table class="table table-dark table-hover align-middle">
                             <thead>
                                 <tr>
@@ -823,6 +849,8 @@
     private Task<AuthenticationState> AuthenticationState { get; set; }
 
     private const string BasePath = "contracts";
+    // Deep pages make complex searches expensive enough to time out.
+    private const int MaxNonAdminPage = 10;
 
     [Parameter]
     public long? ContractRowId { get; set; }
@@ -840,6 +868,7 @@
     private string _activeTab = "search";
     private bool _showAdvancedFilters;
     private bool _isLoading;
+    private int _searchVersion;
     private bool _canManage;
     private int? _comparingIndex;
     private IReadOnlyList<AttachmentExtractionResult> _extractorComparison;
@@ -867,10 +896,14 @@
         _canManage = (auth?.User.IsAdmin() ?? false) || isLocalLoopbackDev;
         _rules = Registry.GetRetentionRules();
 
-        await RefreshStatusAsync();
-
         Navigation.LocationChanged += OnLocationChanged;
         await ApplyUrlAsync();
+
+        // The status can be slow to compute; load it after the search and not at all while prerendering.
+        if (RendererInfo.IsInteractive)
+        {
+            await RefreshStatusAsync();
+        }
     }
 
     public void Dispose() => Navigation.LocationChanged -= OnLocationChanged;
@@ -899,6 +932,12 @@
 
         _activeTab = string.Equals(GetQueryValue(query, "tab"), "rules", StringComparison.OrdinalIgnoreCase) ? "rules" : "search";
         _applied = ParseSearchRequest(query);
+
+        if (!_canManage)
+        {
+            _applied.Page = Math.Min(_applied.Page, MaxNonAdminPage);
+        }
+
         _request = _applied.Clone();
         _showAdvancedFilters |= HasAdvancedFilters(_applied);
 
@@ -916,6 +955,14 @@
         _extractorComparison = null;
 
         string searchKey = BuildUrl(null, _applied);
+
+        if (_activeTab == "search" && !RendererInfo.IsInteractive)
+        {
+            // Prerendering would block the initial response on the search and then run it again once interactive.
+            // Render the loading state immediately instead and let the interactive render perform the search once.
+            _isLoading = true;
+            return;
+        }
 
         if (_activeTab == "search" && (_forceSearch || !string.Equals(searchKey, _appliedSearchKey, StringComparison.Ordinal)))
         {
@@ -939,22 +986,39 @@
 
     private async Task ExecuteSearchAsync()
     {
+        int searchVersion = ++_searchVersion;
         _isLoading = true;
         _errorMessage = null;
         _noticeMessage = null;
 
+        // Searches started by navigation only re-render once they complete, so show the loading state now.
+        StateHasChanged();
+
         try
         {
-            _response = await Registry.SearchAsync(_applied.Clone(), CancellationToken.None);
-            _noticeMessage = _response.Notice;
+            ContractSearchResponse response = await Registry.SearchAsync(_applied.Clone(), CancellationToken.None);
+
+            if (searchVersion == _searchVersion)
+            {
+                _response = response;
+                _noticeMessage = response.Notice;
+            }
         }
         catch (Exception ex)
         {
-            _errorMessage = ex.Message;
+            if (searchVersion == _searchVersion)
+            {
+                _errorMessage = ex.Message;
+            }
         }
         finally
         {
-            _isLoading = false;
+            if (searchVersion == _searchVersion)
+            {
+                _isLoading = false;
+            }
+
+            StateHasChanged();
         }
     }
 

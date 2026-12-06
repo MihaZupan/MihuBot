@@ -1,3 +1,5 @@
+using System.Text.Json;
+using Microsoft.Extensions.Caching.Hybrid;
 using MihuBot.ContractRegistry.Extraction;
 
 #nullable enable
@@ -11,21 +13,31 @@ namespace MihuBot.ContractRegistry;
 /// </summary>
 public sealed class ContractRegistryService
 {
+    private const string SearchCacheTag = $"{nameof(ContractRegistryService)}/Search";
+
+    private static readonly HybridCacheEntryOptions s_searchCacheOptions = new()
+    {
+        Expiration = TimeSpan.FromMinutes(5),
+        LocalCacheExpiration = TimeSpan.FromMinutes(5),
+    };
+
     private readonly ContractRegistryStore _store;
     private readonly ContractRegistryRetentionStore _retentionStore;
     private readonly ContractRegistryAttachmentService _attachmentService;
     private readonly ContractRegistrySyncService _syncService;
     private readonly ContractRegistryEmbeddingService _embeddingService;
+    private readonly HybridCache _cache;
 
     public bool SemanticAvailable => _embeddingService.IsAvailable;
 
-    public ContractRegistryService(ContractRegistryStore store, ContractRegistryRetentionStore retentionStore, ContractRegistryAttachmentService attachmentService, ContractRegistrySyncService syncService, ContractRegistryEmbeddingService embeddingService)
+    public ContractRegistryService(ContractRegistryStore store, ContractRegistryRetentionStore retentionStore, ContractRegistryAttachmentService attachmentService, ContractRegistrySyncService syncService, ContractRegistryEmbeddingService embeddingService, HybridCache cache)
     {
         _store = store;
         _retentionStore = retentionStore;
         _attachmentService = attachmentService;
         _syncService = syncService;
         _embeddingService = embeddingService;
+        _cache = cache;
     }
 
     public async Task<ContractRegistryStatus> GetStatusAsync(CancellationToken cancellationToken)
@@ -58,6 +70,17 @@ public sealed class ContractRegistryService
     {
         ArgumentNullException.ThrowIfNull(request);
 
+        // Keyword searches over the full registry can take seconds; reuse recent results for reloads and back navigation.
+        return await _cache.GetOrCreateAsync(
+            $"{nameof(ContractRegistryService)}/{nameof(SearchAsync)}/{JsonSerializer.Serialize(request).GetUtf8Sha3_512HashBase64Url()}",
+            async cancellationToken => await SearchCoreAsync(request, cancellationToken),
+            s_searchCacheOptions,
+            [SearchCacheTag],
+            cancellationToken);
+    }
+
+    private async Task<ContractSearchResponse> SearchCoreAsync(ContractSearchRequest request, CancellationToken cancellationToken)
+    {
         IReadOnlyList<RetentionRule> allRules = _retentionStore.GetRules();
         RetentionRule? filterRule = !string.IsNullOrWhiteSpace(request.RuleId)
             ? allRules.FirstOrDefault(r => string.Equals(r.Id, request.RuleId, StringComparison.Ordinal))
@@ -122,13 +145,30 @@ public sealed class ContractRegistryService
 
     public IReadOnlyList<RetentionRule> GetRetentionRules() => _retentionStore.GetRules();
 
-    public Task SaveRetentionRuleAsync(RetentionRule rule) => _retentionStore.SaveRuleAsync(rule);
+    // Rules affect both the rule filter and the matched-rule badges on results, so cached searches are dropped when they change.
+    public async Task SaveRetentionRuleAsync(RetentionRule rule)
+    {
+        await _retentionStore.SaveRuleAsync(rule);
+        await _cache.RemoveByTagAsync(SearchCacheTag);
+    }
 
-    public Task DeleteRetentionRuleAsync(string id) => _retentionStore.DeleteRuleAsync(id);
+    public async Task DeleteRetentionRuleAsync(string id)
+    {
+        await _retentionStore.DeleteRuleAsync(id);
+        await _cache.RemoveByTagAsync(SearchCacheTag);
+    }
 
-    public Task SetRetentionRuleEnabledAsync(string id, bool enabled) => _retentionStore.SetRuleEnabledAsync(id, enabled);
+    public async Task SetRetentionRuleEnabledAsync(string id, bool enabled)
+    {
+        await _retentionStore.SetRuleEnabledAsync(id, enabled);
+        await _cache.RemoveByTagAsync(SearchCacheTag);
+    }
 
-    public Task AddPresetRuleAsync(string presetId) => _retentionStore.AddPresetAsync(presetId);
+    public async Task AddPresetRuleAsync(string presetId)
+    {
+        await _retentionStore.AddPresetAsync(presetId);
+        await _cache.RemoveByTagAsync(SearchCacheTag);
+    }
 
     public Task<bool> TriggerMetadataSyncAsync(CancellationToken cancellationToken) => _syncService.TriggerManualSyncAsync(cancellationToken);
 
