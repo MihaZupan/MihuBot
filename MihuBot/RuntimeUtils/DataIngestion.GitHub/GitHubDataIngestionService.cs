@@ -24,12 +24,22 @@ public sealed record RepositoryIngestionStats(
 {
     public static async Task<RepositoryIngestionStats> CreateAsync(RepositoryInfo repo, GitHubDbContext db, CancellationToken cancellationToken)
     {
-        return new RepositoryIngestionStats(
-            repo.FullName,
+        return Create(
+            repo,
             await db.Issues.AsNoTracking().Where(i => i.RepositoryId == repo.Id).CountAsync(cancellationToken),
             await db.Comments.AsNoTracking().Where(c => c.Issue.RepositoryId == repo.Id).CountAsync(cancellationToken),
             await db.IngestedEmbeddings.AsNoTracking().Where(s => s.RepositoryId == repo.Id).CountAsync(cancellationToken),
-            await db.TextEntries.AsNoTracking().Where(t => t.RepositoryId == repo.Id).CountAsync(cancellationToken),
+            await db.TextEntries.AsNoTracking().Where(t => t.RepositoryId == repo.Id).CountAsync(cancellationToken));
+    }
+
+    public static RepositoryIngestionStats Create(RepositoryInfo repo, int issueCount, int commentCount, int searchVectorCount, int fullTextEntries)
+    {
+        return new RepositoryIngestionStats(
+            repo.FullName,
+            issueCount,
+            commentCount,
+            searchVectorCount,
+            fullTextEntries,
             RescanInProgress: repo.IssueRescanCursor != null || repo.PullRequestRescanCursor != null || repo.DiscussionRescanCursor != null,
             InitialIngestion: repo.InitialIngestionInProgress);
     }
@@ -131,19 +141,40 @@ public sealed class GitHubDataIngestionService : PeriodicBackgroundService
             .OrderBy(r => r.FullName)
             .ToArray();
 
-        List<RepositoryIngestionStats> repoStats = [];
+        // Each table is scanned once, grouped by repository, and the totals are derived from those counts.
+        Dictionary<long, int> issueCounts = await db.Issues.AsNoTracking()
+            .GroupBy(i => i.RepositoryId)
+            .Select(g => new { g.Key, Count = g.Count() })
+            .ToDictionaryAsync(g => g.Key, g => g.Count, cancellationToken);
 
-        // This is super expensive, but runs just once every ~5 minutes
-        foreach (RepositoryInfo repo in repos)
-        {
-            repoStats.Add(await RepositoryIngestionStats.CreateAsync(repo, db, cancellationToken));
-        }
+        Dictionary<long, int> commentCounts = await db.Comments.AsNoTracking()
+            .Join(db.Issues, c => c.IssueId, i => i.Id, (c, i) => i.RepositoryId)
+            .GroupBy(repositoryId => repositoryId)
+            .Select(g => new { g.Key, Count = g.Count() })
+            .ToDictionaryAsync(g => g.Key, g => g.Count, cancellationToken);
+
+        Dictionary<long, int> embeddingCounts = await db.IngestedEmbeddings.AsNoTracking()
+            .GroupBy(e => e.RepositoryId)
+            .Select(g => new { g.Key, Count = g.Count() })
+            .ToDictionaryAsync(g => g.Key, g => g.Count, cancellationToken);
+
+        Dictionary<long, int> textEntryCounts = await db.TextEntries.AsNoTracking()
+            .GroupBy(t => t.RepositoryId)
+            .Select(g => new { g.Key, Count = g.Count() })
+            .ToDictionaryAsync(g => g.Key, g => g.Count, cancellationToken);
+
+        RepositoryIngestionStats[] repoStats = [.. repos.Select(repo => RepositoryIngestionStats.Create(
+            repo,
+            issueCounts.GetValueOrDefault(repo.Id),
+            commentCounts.GetValueOrDefault(repo.Id),
+            embeddingCounts.GetValueOrDefault(repo.Id),
+            textEntryCounts.GetValueOrDefault(repo.Id)))];
 
         Stats = new GitHubDataIngestionStats(
-            await db.Issues.AsNoTracking().CountAsync(cancellationToken),
-            await db.Comments.AsNoTracking().CountAsync(cancellationToken),
-            await db.IngestedEmbeddings.AsNoTracking().CountAsync(cancellationToken),
-            [.. repoStats]);
+            issueCounts.Values.Sum(),
+            commentCounts.Values.Sum(),
+            embeddingCounts.Values.Sum(),
+            repoStats);
     }
 
     public async Task<long> TryGetKnownRepositoryIdAsync(string? repoName, CancellationToken cancellationToken = default)
