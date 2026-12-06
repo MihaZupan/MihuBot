@@ -15,9 +15,19 @@ public sealed class ContractRegistryDbContext(DbContextOptions<ContractRegistryD
     public DbSet<CrPartyEntry> Parties { get; set; }
     public DbSet<CrAttachmentEntry> Attachments { get; set; }
     public DbSet<CrEmbeddingEntry> Embeddings { get; set; }
+    public DbSet<CrBacklogEntry> Backlog { get; set; }
+
+    public const string BacklogSequenceName = "cr_backlog_seq";
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        modelBuilder.HasSequence<long>(BacklogSequenceName);
+
+        modelBuilder.Entity<CrBacklogEntry>(entity =>
+        {
+            entity.Property(e => e.Seq).HasDefaultValueSql($"nextval('{BacklogSequenceName}')");
+        });
+
         modelBuilder.Entity<CrContractEntry>(entity =>
         {
             entity.HasIndex(e => e.DeletedUpstreamAt).HasFilter("deleted_upstream_at IS NOT NULL");
@@ -341,4 +351,33 @@ public sealed class CrEmbeddingEntry
     public DateTimeOffset EmbeddedAt { get; set; }
 
     public CrContractEntry Contract { get; set; }
+}
+
+/// <summary>
+/// Work queue of contracts whose embeddings/attachments need to be (re)evaluated against the retention rules,
+/// so background workers never have to scan <c>cr_contracts</c> to find work.
+/// </summary>
+[Table("cr_backlog")]
+[PrimaryKey(nameof(Queue), nameof(ContractId))]
+public sealed class CrBacklogEntry
+{
+    [Column("queue")]
+    public ContractBacklogQueue Queue { get; set; }
+
+    [Column("contract_id")]
+    public long ContractId { get; set; }
+
+    /// <summary>Bumped whenever the entry is re-queued, so a worker only completes the exact version it processed.</summary>
+    [Column("seq")]
+    public long Seq { get; set; }
+
+    /// <summary>Redo work even if it looks up to date (re-embed, retry permanently failed downloads).</summary>
+    [Column("force")]
+    public bool Force { get; set; }
+}
+
+public enum ContractBacklogQueue : short
+{
+    Embeddings = 0,
+    Attachments = 1,
 }

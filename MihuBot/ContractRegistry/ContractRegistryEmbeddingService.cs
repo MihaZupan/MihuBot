@@ -11,8 +11,8 @@ using Qdrant.Client;
 namespace MihuBot.ContractRegistry;
 
 /// <summary>
-/// Optional background service that generates embeddings for contracts matching enabled retention rules
-/// (where SyncEmbeddings is true) and stores them in Qdrant for semantic and hybrid search.
+/// Optional background service that generates embeddings for contracts queued in the <c>cr_backlog</c> table that match
+/// enabled retention rules (where SyncEmbeddings is true) and stores them in Qdrant for semantic and hybrid search.
 /// Reuses <see cref="VectorSearchHelper"/> for collection setup, chunked/cached embeddings, and vector search.
 /// </summary>
 public sealed class ContractRegistryEmbeddingService : BackgroundService
@@ -30,7 +30,6 @@ public sealed class ContractRegistryEmbeddingService : BackgroundService
     private readonly IEmbeddingGenerator<string, Embedding<float>>? _embeddingGenerator;
     private readonly QdrantClient? _qdrantClient;
     private readonly VectorStore? _vectorStore;
-    private readonly Dictionary<string, long?> _ruleCursors = [];
 
     public bool IsAvailable => _embeddingGenerator is not null && _qdrantClient is not null && _vectorStore is not null;
 
@@ -75,16 +74,16 @@ public sealed class ContractRegistryEmbeddingService : BackgroundService
 
         do
         {
-            if (!_serviceConfiguration.PauseContractRegistryEmbeddings && !_serviceConfiguration.PauseSemanticIngestion)
+            try
             {
-                try
+                // Drain the backlog, then wait for more work to be queued.
+                while (!_serviceConfiguration.PauseContractRegistryEmbeddings && !_serviceConfiguration.PauseSemanticIngestion && await EmbedBatchAsync(stoppingToken))
                 {
-                    await EmbedBatchAsync(stoppingToken);
                 }
-                catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
-                {
-                    _logger.LogWarning(ex, "ContractRegistry embedding batch failed");
-                }
+            }
+            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+            {
+                _logger.LogWarning(ex, "ContractRegistry embedding batch failed");
             }
         }
         while (await timer.WaitForNextTickAsync(stoppingToken));
@@ -139,22 +138,15 @@ public sealed class ContractRegistryEmbeddingService : BackgroundService
         return false;
     }
 
-    private async Task EmbedBatchAsync(CancellationToken cancellationToken)
+    /// <summary>Processes one batch of queued contracts and pending attachment content. Returns false once there was nothing to do.</summary>
+    private async Task<bool> EmbedBatchAsync(CancellationToken cancellationToken)
     {
-        if (!IsAvailable)
-        {
-            return;
-        }
-
-        IReadOnlyList<RetentionRule> rules = _retentionStore.GetRules()
-            .Where(r => r.Enabled && r.SyncEmbeddings && r.HasAnyCriteria)
-            .ToList();
-
+        List<CrBacklogEntry> backlog = await _store.GetBacklogAsync(ContractBacklogQueue.Embeddings, BatchSize, cancellationToken);
         IReadOnlyList<AttachmentContentEmbeddingCandidate> attachmentCandidates = await _store.FindAttachmentsForContentEmbeddingAsync(AttachmentBatchSize, cancellationToken);
 
-        if (rules.Count == 0 && attachmentCandidates.Count == 0)
+        if (backlog.Count == 0 && attachmentCandidates.Count == 0)
         {
-            return;
+            return false;
         }
 
         VectorStoreCollection<Guid, ContractRegistrySemanticRecord> collection = await VectorSearchHelper.EnsureCollectionAsync<ContractRegistrySemanticRecord>(
@@ -163,47 +155,9 @@ public sealed class ContractRegistryEmbeddingService : BackgroundService
             CollectionName,
             cancellationToken);
 
-        foreach (RetentionRule rule in rules)
+        if (backlog.Count > 0)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            _ruleCursors.TryGetValue(rule.Id, out long? cursor);
-            RuleCandidatePage<ContractEmbeddingCandidate> page = await _store.FindContractsForEmbeddingAsync(rule, BatchSize, cursor, cancellationToken);
-            _ruleCursors[rule.Id] = page.NextBeforeContractId;
-            IReadOnlyList<ContractEmbeddingCandidate> candidates = page.Items;
-
-            if (candidates.Count == 0)
-            {
-                continue;
-            }
-
-            (List<Embedding<float>> embeddings, int tokens) = await VectorSearchHelper.GenerateEmbeddingsChunkedAsync(
-                _embeddingGenerator!,
-                candidates.Select(c => c.EmbeddingText).ToArray(),
-                chunkSize: 100,
-                cancellationToken: cancellationToken);
-
-            var records = new List<ContractRegistrySemanticRecord>(candidates.Count);
-            var marked = new List<(long ContractId, string ContentHash)>(candidates.Count);
-
-            for (int i = 0; i < candidates.Count && i < embeddings.Count; i++)
-            {
-                ContractEmbeddingCandidate candidate = candidates[i];
-                records.Add(new ContractRegistrySemanticRecord
-                {
-                    Id = ContractRegistrySemanticRecord.CreateDeterministicId(candidate.ContractId),
-                    ContractId = candidate.ContractId,
-                    Vector = embeddings[i].Vector,
-                });
-                marked.Add((candidate.ContractId, candidate.ContentHash));
-            }
-
-            if (records.Count > 0)
-            {
-                await collection.UpsertAsync(records, cancellationToken);
-                await _store.MarkEmbeddedAsync(marked, cancellationToken);
-            }
-
+            int tokens = await EmbedContractsAsync(collection, backlog, cancellationToken);
             await ThrottleAsync(tokens, cancellationToken);
         }
 
@@ -214,6 +168,76 @@ public sealed class ContractRegistryEmbeddingService : BackgroundService
             int tokens = await EmbedAttachmentContentAsync(collection, candidate, cancellationToken);
             await ThrottleAsync(tokens, cancellationToken);
         }
+
+        return true;
+    }
+
+    /// <summary>Embeds queued contracts matching an embedding rule and removes the embeddings of ones that no longer match any.</summary>
+    private async Task<int> EmbedContractsAsync(VectorStoreCollection<Guid, ContractRegistrySemanticRecord> collection, List<CrBacklogEntry> backlog, CancellationToken cancellationToken)
+    {
+        List<RetentionRule> rules = [.. _retentionStore.GetRules().Where(r => r.Enabled && r.SyncEmbeddings && r.HasAnyCriteria)];
+        Dictionary<long, bool> forced = backlog.ToDictionary(b => b.ContractId, b => b.Force);
+        IReadOnlyList<ContractSyncItem> items = await _store.GetContractsForSyncAsync([.. forced.Keys], cancellationToken);
+
+        var toEmbed = new List<(long ContractId, string ContentHash, string Text)>();
+        var toRemove = new List<long>();
+
+        foreach (ContractSyncItem item in items)
+        {
+            long contractId = item.Summary.Id;
+
+            if (!rules.Any(r => RetentionRuleMatcher.Matches(r, item.Summary, item.Parties)))
+            {
+                if (item.EmbeddedContentHash is not null)
+                {
+                    toRemove.Add(contractId);
+                }
+
+                continue;
+            }
+
+            if (!forced[contractId] && string.Equals(item.EmbeddedContentHash, item.ContentHash, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            string text = ContractMetadataParser.BuildEmbeddingText(item.Summary, item.Parties, [.. item.Attachments.Select(a => a.Source.FileName)], item.Note);
+
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                toEmbed.Add((contractId, item.ContentHash, text));
+            }
+        }
+
+        int tokens = 0;
+
+        if (toEmbed.Count > 0)
+        {
+            (List<Embedding<float>> embeddings, tokens) = await VectorSearchHelper.GenerateEmbeddingsChunkedAsync(
+                _embeddingGenerator!,
+                [.. toEmbed.Select(e => e.Text)],
+                chunkSize: 100,
+                cancellationToken: cancellationToken);
+
+            ContractRegistrySemanticRecord[] records = [.. toEmbed.Zip(embeddings, (e, embedding) => new ContractRegistrySemanticRecord
+            {
+                Id = ContractRegistrySemanticRecord.CreateDeterministicId(e.ContractId),
+                ContractId = e.ContractId,
+                Vector = embedding.Vector,
+            })];
+
+            await collection.UpsertAsync(records, cancellationToken);
+            await _store.MarkEmbeddedAsync([.. toEmbed.Take(records.Length).Select(e => (e.ContractId, e.ContentHash))], cancellationToken);
+        }
+
+        if (toRemove.Count > 0)
+        {
+            await collection.DeleteAsync(toRemove.Select(ContractRegistrySemanticRecord.CreateDeterministicId), cancellationToken);
+            await _store.RemoveEmbeddingsAsync([.. toRemove], cancellationToken);
+        }
+
+        await _store.CompleteBacklogAsync(ContractBacklogQueue.Embeddings, backlog, cancellationToken);
+        return tokens;
     }
 
     private async Task<int> EmbedAttachmentContentAsync(VectorStoreCollection<Guid, ContractRegistrySemanticRecord> collection, AttachmentContentEmbeddingCandidate candidate, CancellationToken cancellationToken)

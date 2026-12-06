@@ -251,14 +251,15 @@ public sealed class ContractRegistryTests : IDisposable
     [Fact]
     public void AttachmentRetryPolicy_BacksOffTransientFailuresAndEventuallyGivesUp()
     {
+        const long MaxBytes = 1_000;
         DateTimeOffset now = DateTimeOffset.UtcNow;
 
         (LocalAttachmentStatus status, int attempts, DateTimeOffset? next) = AttachmentRetryPolicy.Apply(LocalAttachmentStatus.Failed, 0, now);
         Assert.Equal(LocalAttachmentStatus.Failed, status);
         Assert.Equal(1, attempts);
         Assert.Equal(now.AddHours(1), next);
-        Assert.False(AttachmentRetryPolicy.IsEligible(status, next, now));
-        Assert.True(AttachmentRetryPolicy.IsEligible(status, next, now.AddHours(2)));
+        Assert.False(AttachmentRetryPolicy.IsEligible(status, next, null, MaxBytes, force: false, now));
+        Assert.True(AttachmentRetryPolicy.IsEligible(status, next, null, MaxBytes, force: false, now.AddHours(2)));
 
         for (int i = 1; i < 5; i++)
         {
@@ -270,9 +271,22 @@ public sealed class ContractRegistryTests : IDisposable
         (status, attempts, next) = AttachmentRetryPolicy.Apply(LocalAttachmentStatus.Failed, attempts, now);
         Assert.Equal(LocalAttachmentStatus.FailedPermanently, status);
         Assert.Null(next);
-        Assert.False(AttachmentRetryPolicy.IsEligible(status, next, now.AddYears(1)));
+        Assert.False(AttachmentRetryPolicy.IsEligible(status, next, null, MaxBytes, force: false, now.AddYears(1)));
+        Assert.True(AttachmentRetryPolicy.IsEligible(status, next, null, MaxBytes, force: true, now));
 
         Assert.Equal((LocalAttachmentStatus.Downloaded, 0, (DateTimeOffset?)null), AttachmentRetryPolicy.Apply(LocalAttachmentStatus.Downloaded, attempts, now));
+        Assert.False(AttachmentRetryPolicy.IsEligible(LocalAttachmentStatus.Downloaded, null, 100, MaxBytes, force: true, now));
+    }
+
+    [Fact]
+    public void AttachmentRetryPolicy_RetriesTooLargeDownloadsOnceTheSizeCapAllows()
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        Assert.False(AttachmentRetryPolicy.IsEligible(LocalAttachmentStatus.SkippedTooLarge, null, 2_000, 1_000, force: false, now));
+        Assert.False(AttachmentRetryPolicy.IsEligible(LocalAttachmentStatus.SkippedTooLarge, null, null, 1_000, force: false, now));
+        Assert.True(AttachmentRetryPolicy.IsEligible(LocalAttachmentStatus.SkippedTooLarge, null, 2_000, 5_000, force: false, now));
+        Assert.True(AttachmentRetryPolicy.IsEligible(LocalAttachmentStatus.SkippedTooLarge, null, 2_000, 1_000, force: true, now));
     }
 
     [Fact]

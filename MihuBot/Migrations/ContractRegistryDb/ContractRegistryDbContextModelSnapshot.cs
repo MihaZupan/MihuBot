@@ -17,7 +17,7 @@ partial class ContractRegistryDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261206184432_ImproveSearchPerformance";
+    public override string LastMigrationId => "20261206221746_AddWorkBacklog";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -27,6 +27,8 @@ partial class ContractRegistryDbContextModelSnapshot : ModelSnapshot
             .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
         NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
+
+        modelBuilder.HasSequence("cr_backlog_seq");
 
         modelBuilder.Entity("MihuBot.ContractRegistry.CrAttachmentEntry", b =>
             {
@@ -142,6 +144,31 @@ partial class ContractRegistryDbContextModelSnapshot : ModelSnapshot
                     .HasFilter("local_status <> 0");
 
                 b.ToTable("cr_attachments");
+            });
+
+        modelBuilder.Entity("MihuBot.ContractRegistry.CrBacklogEntry", b =>
+            {
+                b.Property<short>("Queue")
+                    .HasColumnType("smallint")
+                    .HasColumnName("queue");
+
+                b.Property<long>("ContractId")
+                    .HasColumnType("bigint")
+                    .HasColumnName("contract_id");
+
+                b.Property<bool>("Force")
+                    .HasColumnType("boolean")
+                    .HasColumnName("force");
+
+                b.Property<long>("Seq")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("bigint")
+                    .HasColumnName("seq")
+                    .HasDefaultValueSql("nextval('cr_backlog_seq')");
+
+                b.HasKey("Queue", "ContractId");
+
+                b.ToTable("cr_backlog");
             });
 
         modelBuilder.Entity("MihuBot.ContractRegistry.CrCatalogEntry", b =>

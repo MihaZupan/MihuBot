@@ -16,6 +16,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
 {
     public const string StorageContainerName = "contract-registry";
     private const long DefaultMaxAttachmentBytes = 50L * 1024 * 1024;
+    private const int BacklogBatchSize = 50;
     private static readonly TimeSpan ContainerRetention = TimeSpan.FromDays(36500);
     private static readonly TimeSpan SyncInterval = TimeSpan.FromMinutes(30);
 
@@ -28,7 +29,6 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
     private readonly ILogger<ContractRegistryAttachmentService> _logger;
     private readonly SemaphoreSlim _syncLock = new(1, 1);
     private readonly SemaphoreSlim _extractCompareLock = new(2, 2);
-    private readonly Dictionary<string, long?> _ruleCursors = [];
 
     private static readonly HashSet<string> s_safeInlineExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -106,39 +106,32 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
 
         _isSyncRunning = true;
         _lastSyncError = null;
-        _syncProgress = "Scanning retention rules...";
+        _syncProgress = "Queuing due download retries...";
 
         try
         {
-            IReadOnlyList<RetentionRule> rules = _retentionStore.GetRules()
-                .Where(r => r.Enabled && r.DownloadAttachments && r.HasAnyCriteria)
-                .ToList();
+            await _store.EnqueueDueAttachmentRetriesAsync(cancellationToken);
 
-            if (rules.Count == 0)
-            {
-                _syncProgress = "No active attachment retention rules.";
-                return;
-            }
-
+            List<RetentionRule> rules = [.. _retentionStore.GetRules().Where(r => r.Enabled && r.DownloadAttachments && r.HasAnyCriteria)];
             int downloaded = 0;
             int attempted = 0;
 
-            foreach (RetentionRule rule in rules)
+            while (attempted < maxDownloadsPerPass && !_serviceConfiguration.PauseContractRegistryAttachmentSync)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                _syncProgress = $"Loading queued contracts ({attempted}/{maxDownloadsPerPass} attempted)...";
+                List<CrBacklogEntry> backlog = await _store.GetBacklogAsync(ContractBacklogQueue.Attachments, BacklogBatchSize, cancellationToken);
 
-                if (attempted >= maxDownloadsPerPass || _serviceConfiguration.PauseContractRegistryAttachmentSync)
+                if (backlog.Count == 0)
                 {
                     break;
                 }
 
-                _syncProgress = $"Finding attachments for rule '{rule.Name}'...";
-                _ruleCursors.TryGetValue(rule.Id, out long? cursor);
-                RuleCandidatePage<ContractAttachmentSource> candidates = await _store.FindAttachmentsForRuleAsync(rule, maxDownloadsPerPass - attempted, cursor, cancellationToken);
-                _ruleCursors[rule.Id] = candidates.NextBeforeContractId;
-                long maxBytes = rule.MaxAttachmentSizeBytes ?? DefaultMaxAttachmentBytes;
+                IReadOnlyList<ContractSyncItem> items = await _store.GetContractsForSyncAsync([.. backlog.Select(b => b.ContractId)], cancellationToken);
+                Dictionary<long, ContractSyncItem> itemsById = items.ToDictionary(i => i.Summary.Id);
+                var processed = new List<CrBacklogEntry>(backlog.Count);
+                DateTimeOffset now = DateTimeOffset.UtcNow;
 
-                foreach (ContractAttachmentSource candidate in candidates.Items)
+                foreach (CrBacklogEntry entry in backlog)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
 
@@ -147,23 +140,34 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
                         break;
                     }
 
-                    if (await _store.IsAttachmentAttemptedAsync(candidate.ContractId, candidate.AttachmentIndex, cancellationToken))
+                    if (itemsById.TryGetValue(entry.ContractId, out ContractSyncItem? item) &&
+                        rules.Where(r => RetentionRuleMatcher.Matches(r, item.Summary, item.Parties)).Max(r => r.MaxAttachmentSizeBytes ?? (long?)DefaultMaxAttachmentBytes) is long maxBytes)
                     {
-                        continue;
+                        foreach (ContractSyncAttachment attachment in item.Attachments)
+                        {
+                            if (!AttachmentRetryPolicy.IsEligible(attachment.Status, attachment.NextAttemptAt, attachment.LocalSizeBytes, maxBytes, entry.Force, now))
+                            {
+                                continue;
+                            }
+
+                            attempted++;
+                            _syncProgress = $"Archiving '{attachment.Source.FileName}' ({attempted}/{maxDownloadsPerPass})...";
+                            LocalAttachmentRecord rec = await DownloadAndStoreAttachmentAsync(attachment.Source, maxBytes, cancellationToken);
+
+                            if (rec.Status == LocalAttachmentStatus.Downloaded)
+                            {
+                                downloaded++;
+                            }
+                        }
                     }
 
-                    attempted++;
-                    _syncProgress = $"Archiving '{candidate.FileName}' ({attempted}/{maxDownloadsPerPass}, rule '{rule.Name}')...";
-                    LocalAttachmentRecord rec = await DownloadAndStoreAttachmentAsync(candidate, maxBytes, cancellationToken);
-
-                    if (rec.Status == LocalAttachmentStatus.Downloaded)
-                    {
-                        downloaded++;
-                    }
+                    processed.Add(entry);
                 }
+
+                await _store.CompleteBacklogAsync(ContractBacklogQueue.Attachments, processed, cancellationToken);
             }
 
-            _syncProgress = $"Completed pass: {downloaded} downloaded ({attempted} checked).";
+            _syncProgress = $"Completed pass: {downloaded} downloaded ({attempted} attempted).";
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {

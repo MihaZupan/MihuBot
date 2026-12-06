@@ -74,9 +74,18 @@ public static class AttachmentRetryPolicy
             : (LocalAttachmentStatus.Failed, attempts, now + s_backoff[attempts - 1]);
     }
 
-    public static bool IsEligible(LocalAttachmentStatus status, DateTimeOffset? nextAttemptAt, DateTimeOffset now) =>
-        status == LocalAttachmentStatus.NotArchived ||
-        (status == LocalAttachmentStatus.Failed && (nextAttemptAt is null || nextAttemptAt <= now));
+    /// <summary>
+    /// Whether an attachment of a contract matching a download rule should be (re)downloaded. Downloads that were too large
+    /// are retried once the size cap allows them; <paramref name="force"/> also retries permanent failures.
+    /// </summary>
+    public static bool IsEligible(LocalAttachmentStatus status, DateTimeOffset? nextAttemptAt, long? knownSizeBytes, long maxBytes, bool force, DateTimeOffset now) => status switch
+    {
+        LocalAttachmentStatus.NotArchived => true,
+        LocalAttachmentStatus.Failed => force || nextAttemptAt is null || nextAttemptAt <= now,
+        LocalAttachmentStatus.SkippedTooLarge => force || knownSizeBytes <= maxBytes,
+        LocalAttachmentStatus.MissingUpstream or LocalAttachmentStatus.FailedPermanently => force,
+        _ => false,
+    };
 }
 
 public sealed record ContractSummary
@@ -135,8 +144,10 @@ public sealed record ContractAttachmentInfo
 /// </summary>
 public sealed record ContractAttachmentSource(long ContractId, int AttachmentIndex, string FileName, string? UpstreamUrl, string? HashValue);
 
-/// <summary>A batch of candidates and the keyset cursor (exclusive upper contract id) to resume from, or null once exhausted.</summary>
-public sealed record RuleCandidatePage<T>(IReadOnlyList<T> Items, long? NextBeforeContractId);
+/// <summary>A queued contract loaded with everything needed to re-evaluate it against the retention rules.</summary>
+public sealed record ContractSyncItem(ContractSummary Summary, IReadOnlyList<ContractParty> Parties, IReadOnlyList<ContractSyncAttachment> Attachments, string? Note, string ContentHash, string? EmbeddedContentHash);
+
+public sealed record ContractSyncAttachment(ContractAttachmentSource Source, LocalAttachmentStatus Status, DateTimeOffset? NextAttemptAt, long? LocalSizeBytes);
 
 public sealed record ContractDetail
 {
@@ -201,6 +212,8 @@ public sealed record ContractRegistryStoreStats
     public long TotalRecords { get; init; }
     public long DeletedUpstreamRecords { get; init; }
     public long EmbeddedRecords { get; init; }
+    public long EmbeddingBacklog { get; init; }
+    public long AttachmentBacklog { get; init; }
     public string? LastIndexFetchedUtc { get; init; }
 }
 
@@ -212,6 +225,8 @@ public sealed record ContractRegistryStatus
     public long TotalRecords { get; init; }
     public long DeletedUpstreamRecords { get; init; }
     public long EmbeddedRecords { get; init; }
+    public long EmbeddingBacklog { get; init; }
+    public long AttachmentBacklog { get; init; }
     public int ArchivedAttachmentCount { get; init; }
     public long ArchivedAttachmentBytes { get; init; }
     public string? LastIndexFetchedUtc { get; init; }
@@ -221,6 +236,7 @@ public sealed record ContractRegistryStatus
     public bool IsAttachmentSyncRunning { get; init; }
     public string? AttachmentSyncProgress { get; init; }
     public string? LastAttachmentSyncError { get; init; }
+    public string? RuleBackfillProgress { get; init; }
     public bool SemanticAvailable { get; init; }
 }
 

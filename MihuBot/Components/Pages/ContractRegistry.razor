@@ -697,6 +697,14 @@
                                     }
                                 </dd>
                                 <dt>Local archive</dt><dd>@_status.ArchivedAttachmentCount.ToString("N0") attachments (@FormatBytes(_status.ArchivedAttachmentBytes))</dd>
+                                <dt>Work queue</dt>
+                                <dd>
+                                    @_status.EmbeddingBacklog.ToString("N0") contracts to embed, @_status.AttachmentBacklog.ToString("N0") to check for downloads
+                                    @if (!string.IsNullOrEmpty(_status.RuleBackfillProgress))
+                                    {
+                                        <div class="small text-muted">@_status.RuleBackfillProgress</div>
+                                    }
+                                </dd>
                             </dl>
                         }
 
@@ -784,6 +792,11 @@
                                                     @if (_canManage)
                                                     {
                                                         <button type="button" class="btn btn-sm btn-outline-secondary me-1" @onclick="() => ToggleRuleAsync(rule)">@(rule.Enabled ? "Disable" : "Enable")</button>
+                                                        @if (rule.Enabled)
+                                                        {
+                                                            <button type="button" class="btn btn-sm btn-outline-info me-1" title="Re-apply this rule to all existing contracts, processing only missing or outdated work" @onclick="() => ResyncRule(rule, force: false)">Resync</button>
+                                                            <button type="button" class="btn btn-sm btn-outline-warning me-1" title="Re-apply this rule to all existing contracts, regenerating up-to-date embeddings and retrying failed or skipped downloads" @onclick="() => ResyncRule(rule, force: true)">Force resync</button>
+                                                        }
                                                         <button type="button" class="btn btn-sm btn-outline-danger" @onclick="() => DeleteRuleAsync(rule.Id)">Delete</button>
                                                     }
                                                 </td>
@@ -1271,6 +1284,13 @@
         }
     }
 
+    private void ResyncRule(RetentionRule rule, bool force)
+    {
+        _noticeMessage = Registry.ResyncRetentionRule(rule.Id, force)
+            ? $"Queuing contracts matching '{rule.Name}' in the background. Refresh the status to follow progress."
+            : $"Rule '{rule.Name}' is not enabled.";
+    }
+
     private async Task CreateRuleAsync()
     {
         if (string.IsNullOrWhiteSpace(_newRuleName))
@@ -1308,7 +1328,7 @@
         _newRuleMinValue = null;
         _newRulePublishedAfter = null;
         _errorMessage = null;
-        _noticeMessage = $"Saved retention rule '{rule.Name}'.";
+        _noticeMessage = $"Saved retention rule '{rule.Name}'. Matching existing contracts are being queued in the background.";
     }
 
     private static string[] SplitCsv(string input) =>

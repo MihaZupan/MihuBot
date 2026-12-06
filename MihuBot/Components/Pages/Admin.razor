@@ -28,12 +28,14 @@
         </tr>
     </thead>
     <tbody>
-        @foreach (var field in _serviceInfoTimeSpanFields
-            .OrderBy(r => r.Name))
+        @foreach ((string name, TimeSpan time) in _serviceInfoTimeSpanFields
+            .Select(f => (f.Name, (TimeSpan)f.GetValue(null)))
+            .Concat(ServiceInfo.LastQueryTimes.Select(e => (e.Key, e.Value)))
+            .OrderBy(r => r.Item1, StringComparer.Ordinal))
         {
             <tr>
-                <td scope="row">@field.Name</td>
-                <td>@((int)((TimeSpan)field.GetValue(null)).TotalMilliseconds) ms</td>
+                <td scope="row">@name</td>
+                <td>@((int)time.TotalMilliseconds) ms</td>
             </tr>
         }
     </tbody>

@@ -14,6 +14,7 @@ public sealed class ContractRegistrySyncService : BackgroundService
     private static readonly TimeSpan SyncInterval = TimeSpan.FromHours(6);
 
     private readonly ContractRegistryStore _store;
+    private readonly ContractRegistryRetentionStore _retentionStore;
     private readonly ContractRegistryOfficialClient _client;
     private readonly ContractRegistryAttachmentService _attachmentService;
     private readonly ServiceConfiguration _serviceConfiguration;
@@ -28,9 +29,10 @@ public sealed class ContractRegistrySyncService : BackgroundService
     public string? Progress => _progress;
     public string? LastError => _lastError;
 
-    public ContractRegistrySyncService(ContractRegistryStore store, ContractRegistryOfficialClient client, ContractRegistryAttachmentService attachmentService, ServiceConfiguration serviceConfiguration, ILogger<ContractRegistrySyncService> logger)
+    public ContractRegistrySyncService(ContractRegistryStore store, ContractRegistryRetentionStore retentionStore, ContractRegistryOfficialClient client, ContractRegistryAttachmentService attachmentService, ServiceConfiguration serviceConfiguration, ILogger<ContractRegistrySyncService> logger)
     {
         _store = store;
+        _retentionStore = retentionStore;
         _client = client;
         _attachmentService = attachmentService;
         _serviceConfiguration = serviceConfiguration;
@@ -121,7 +123,7 @@ public sealed class ContractRegistrySyncService : BackgroundService
                     _progress = $"Importing month {manifest.Month} ({completed + 1}/{pending.Count}) with soft-delete preservation...";
 
                     IAsyncEnumerable<ParsedContractRecord> stream = ContractRegistryOfficialClient.StreamDumpRecordsAsync(tempFile.Path, manifest.Month, cancellationToken);
-                    MonthSyncResult result = await _store.UpsertMonthWithSoftDeleteAsync(manifest.Month, manifest.ExpectedHash, stream, cancellationToken);
+                    MonthSyncResult result = await _store.UpsertMonthWithSoftDeleteAsync(manifest.Month, manifest.ExpectedHash, stream, _retentionStore.GetRules(), cancellationToken);
                     await _attachmentService.DeleteBlobsAsync(result.DetachedStoragePaths, cancellationToken);
 
                     completed++;

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.Extensions.Caching.Hybrid;
+using Microsoft.Extensions.Logging;
 using MihuBot.ContractRegistry.Extraction;
 
 #nullable enable
@@ -27,10 +28,13 @@ public sealed class ContractRegistryService
     private readonly ContractRegistrySyncService _syncService;
     private readonly ContractRegistryEmbeddingService _embeddingService;
     private readonly HybridCache _cache;
+    private readonly ILogger<ContractRegistryService> _logger;
+    private readonly SemaphoreSlim _backfillLock = new(1, 1);
+    private volatile string? _backfillProgress;
 
     public bool SemanticAvailable => _embeddingService.IsAvailable;
 
-    public ContractRegistryService(ContractRegistryStore store, ContractRegistryRetentionStore retentionStore, ContractRegistryAttachmentService attachmentService, ContractRegistrySyncService syncService, ContractRegistryEmbeddingService embeddingService, HybridCache cache)
+    public ContractRegistryService(ContractRegistryStore store, ContractRegistryRetentionStore retentionStore, ContractRegistryAttachmentService attachmentService, ContractRegistrySyncService syncService, ContractRegistryEmbeddingService embeddingService, HybridCache cache, ILogger<ContractRegistryService> logger)
     {
         _store = store;
         _retentionStore = retentionStore;
@@ -38,6 +42,7 @@ public sealed class ContractRegistryService
         _syncService = syncService;
         _embeddingService = embeddingService;
         _cache = cache;
+        _logger = logger;
     }
 
     public async Task<ContractRegistryStatus> GetStatusAsync(CancellationToken cancellationToken)
@@ -53,6 +58,8 @@ public sealed class ContractRegistryService
             TotalRecords = stats.TotalRecords,
             DeletedUpstreamRecords = stats.DeletedUpstreamRecords,
             EmbeddedRecords = stats.EmbeddedRecords,
+            EmbeddingBacklog = stats.EmbeddingBacklog,
+            AttachmentBacklog = stats.AttachmentBacklog,
             ArchivedAttachmentCount = archivedCount,
             ArchivedAttachmentBytes = archivedBytes,
             LastIndexFetchedUtc = stats.LastIndexFetchedUtc,
@@ -62,6 +69,7 @@ public sealed class ContractRegistryService
             IsAttachmentSyncRunning = _attachmentService.IsSyncRunning,
             AttachmentSyncProgress = _attachmentService.SyncProgress,
             LastAttachmentSyncError = _attachmentService.LastSyncError,
+            RuleBackfillProgress = _backfillProgress,
             SemanticAvailable = _embeddingService.IsAvailable,
         };
     }
@@ -157,23 +165,96 @@ public sealed class ContractRegistryService
 
     public IReadOnlyList<RetentionRule> GetRetentionRules() => _retentionStore.GetRules();
 
+    private RetentionRule? FindRule(string id) =>
+        _retentionStore.GetRules().FirstOrDefault(r => string.Equals(r.Id, id, StringComparison.Ordinal));
+
     // Rules affect both the rule filter and the matched-rule badges on results, so cached searches are dropped when they change.
+    // Rule changes also queue the affected contracts, so the workers apply the new rules to previously imported contracts too.
     public async Task SaveRetentionRuleAsync(RetentionRule rule)
     {
+        RetentionRule? previous = string.IsNullOrWhiteSpace(rule.Id) ? null : FindRule(rule.Id);
+
         await _retentionStore.SaveRuleAsync(rule);
         await _cache.RemoveByTagAsync(SearchCacheTag);
+
+        // Contracts that only matched the old criteria need to be re-evaluated so their embeddings get removed.
+        if (previous is { Enabled: true, SyncEmbeddings: true })
+        {
+            QueueRuleBackfill(previous, embeddings: true, attachments: false, force: false);
+        }
+
+        if (FindRule(rule.Id) is { Enabled: true } saved)
+        {
+            QueueRuleBackfill(saved, saved.SyncEmbeddings, saved.DownloadAttachments, force: false);
+        }
     }
 
     public async Task DeleteRetentionRuleAsync(string id)
     {
+        RetentionRule? previous = FindRule(id);
+
         await _retentionStore.DeleteRuleAsync(id);
         await _cache.RemoveByTagAsync(SearchCacheTag);
+
+        if (previous is { Enabled: true, SyncEmbeddings: true })
+        {
+            QueueRuleBackfill(previous, embeddings: true, attachments: false, force: false);
+        }
     }
 
     public async Task SetRetentionRuleEnabledAsync(string id, bool enabled)
     {
         await _retentionStore.SetRuleEnabledAsync(id, enabled);
         await _cache.RemoveByTagAsync(SearchCacheTag);
+
+        if (FindRule(id) is { } rule)
+        {
+            QueueRuleBackfill(rule, rule.SyncEmbeddings, enabled && rule.DownloadAttachments, force: false);
+        }
+    }
+
+    /// <summary>
+    /// Re-applies a rule to all existing contracts. With <paramref name="force"/>, up-to-date embeddings are regenerated
+    /// and permanently failed or skipped downloads are retried.
+    /// </summary>
+    public bool ResyncRetentionRule(string id, bool force)
+    {
+        if (FindRule(id) is not { Enabled: true } rule)
+        {
+            return false;
+        }
+
+        QueueRuleBackfill(rule, rule.SyncEmbeddings, rule.DownloadAttachments, force);
+        return true;
+    }
+
+    private void QueueRuleBackfill(RetentionRule rule, bool embeddings, bool attachments, bool force)
+    {
+        if (!embeddings && !attachments)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            await _backfillLock.WaitAsync();
+
+            try
+            {
+                _backfillProgress = $"Queuing contracts matching rule '{rule.Name}'...";
+                int count = await _store.EnqueueRuleMatchesAsync(rule, embeddings, attachments, force, CancellationToken.None);
+                _backfillProgress = $"Queued {count:N0} contracts matching rule '{rule.Name}'.";
+            }
+            catch (Exception ex)
+            {
+                _backfillProgress = $"Queuing contracts for rule '{rule.Name}' failed: {ex.GetFullMessage()}";
+                _logger.LogWarning(ex, "ContractRegistry backfill for rule {RuleName} failed", rule.Name);
+            }
+            finally
+            {
+                _backfillLock.Release();
+            }
+        });
     }
 
     public Task<bool> TriggerMetadataSyncAsync(CancellationToken cancellationToken) => _syncService.TriggerManualSyncAsync(cancellationToken);
