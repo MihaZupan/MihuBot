@@ -16,9 +16,7 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
 {
     public const string IndexUrl = "https://data.smlouvy.gov.cz/index.xml";
     private const long MaxIndexBytes = 12_000_000;
-    private const double MetadataBytesPerSecond = 4_800_000;
     private const int MetadataRequestIntervalMs = 210;
-    private const double AttachmentBytesPerSecond = 3_000_000;
     private const int AttachmentRequestIntervalMs = 500;
 
     private readonly HttpClient _http;
@@ -36,7 +34,7 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
 
         _http = new HttpClient(handler)
         {
-            Timeout = TimeSpan.FromSeconds(90),
+            MaxResponseContentBufferSize = MaxIndexBytes,
         };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
     }
@@ -51,26 +49,8 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
     {
         await WaitForRequestSlotAsync(MetadataRequestIntervalMs, cancellationToken);
 
-        using HttpResponseMessage response = await _http.GetAsync(IndexUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        response.EnsureSuccessStatusCode();
-
-        await using Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-        using var ms = new MemoryStream();
-        byte[] buffer = new byte[65536];
-        int read;
-
-        while ((read = await ReadWithIdleTimeoutAsync(stream, buffer, cancellationToken)) > 0)
-        {
-            if (ms.Length + read > MaxIndexBytes)
-            {
-                throw new InvalidDataException($"Index exceeded {MaxIndexBytes} byte safety limit.");
-            }
-
-            ms.Write(buffer, 0, read);
-            await ThrottleBytesAsync(read, MetadataBytesPerSecond, cancellationToken);
-        }
-
-        return ParseIndexXml(ms.ToArray());
+        byte[] xml = await _http.GetByteArrayAsync(IndexUrl, cancellationToken);
+        return ParseIndexXml(xml);
     }
 
     public static List<RegistryMonthManifest> ParseIndexXml(byte[] xmlBytes)
@@ -174,25 +154,11 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
             ? IncrementalHash.CreateHash(HashAlgorithmName.SHA1)
             : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
-        await using Stream network = await response.Content.ReadAsStreamAsync(cancellationToken);
-        await using FileStream output = new(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true);
+        long totalRead = await CopyDownloadAsync(response.Content, destinationPath, manifest.ExpectedBytes, hasher, cancellationToken);
 
-        byte[] buffer = new byte[65536];
-        long totalRead = 0;
-        int read;
-
-        while ((read = await ReadWithIdleTimeoutAsync(network, buffer, cancellationToken)) > 0)
+        if (totalRead > manifest.ExpectedBytes)
         {
-            totalRead += read;
-
-            if (totalRead > manifest.ExpectedBytes)
-            {
-                throw new InvalidDataException($"Dump {manifest.Month} exceeded expected size of {manifest.ExpectedBytes} bytes.");
-            }
-
-            hasher.AppendData(buffer, 0, read);
-            await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-            await ThrottleBytesAsync(read, MetadataBytesPerSecond, cancellationToken);
+            throw new InvalidDataException($"Dump {manifest.Month} exceeded expected size of {manifest.ExpectedBytes} bytes.");
         }
 
         if (totalRead != manifest.ExpectedBytes)
@@ -277,25 +243,11 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
         string? contentType = response.Content.Headers.ContentType?.MediaType;
 
         using IncrementalHash? hasher = TryGetHashAlgorithm(hashAlgorithm) is { } algorithm && !string.IsNullOrEmpty(expectedHash) ? IncrementalHash.CreateHash(algorithm) : null;
-        await using Stream network = await response.Content.ReadAsStreamAsync(cancellationToken);
-        await using FileStream output = new(tempFilePath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true);
+        long totalRead = await CopyDownloadAsync(response.Content, tempFilePath, maxBytes, hasher, cancellationToken);
 
-        byte[] buffer = new byte[65536];
-        long totalRead = 0;
-        int read;
-
-        while ((read = await ReadWithIdleTimeoutAsync(network, buffer, cancellationToken)) > 0)
+        if (totalRead > maxBytes)
         {
-            totalRead += read;
-
-            if (totalRead > maxBytes)
-            {
-                return new DownloadedAttachmentResult(LocalAttachmentStatus.SkippedTooLarge, totalRead, contentType, $"Stream exceeded cap of {maxBytes:N0} bytes.");
-            }
-
-            hasher?.AppendData(buffer, 0, read);
-            await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-            await ThrottleBytesAsync(read, AttachmentBytesPerSecond, cancellationToken);
+            return new DownloadedAttachmentResult(LocalAttachmentStatus.SkippedTooLarge, totalRead, contentType, $"Stream exceeded cap of {maxBytes:N0} bytes.");
         }
 
         if (hasher is not null && !string.Equals(Convert.ToHexStringLower(hasher.GetHashAndReset()), expectedHash!.Trim(), StringComparison.OrdinalIgnoreCase))
@@ -305,6 +257,39 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
         }
 
         return new DownloadedAttachmentResult(LocalAttachmentStatus.Downloaded, totalRead, contentType, null);
+    }
+
+    private static async Task<long> CopyDownloadAsync(HttpContent content, string destinationPath, long maxBytes, IncrementalHash? hasher, CancellationToken cancellationToken)
+    {
+        await using Stream network = await content.ReadAsStreamAsync(cancellationToken);
+        await using FileStream output = new(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true);
+        using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+        byte[] buffer = new byte[65536];
+        long totalRead = 0;
+
+        while (true)
+        {
+            idleCts.CancelAfter(TimeSpan.FromSeconds(45));
+            int read = await network.ReadAsync(buffer, idleCts.Token);
+
+            if (read == 0)
+            {
+                break;
+            }
+
+            totalRead += read;
+
+            if (totalRead > maxBytes)
+            {
+                break;
+            }
+
+            hasher?.AppendData(buffer, 0, read);
+            await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+        }
+
+        return totalRead;
     }
 
     private static HashAlgorithmName? TryGetHashAlgorithm(string? name) => name?.Trim().ToUpperInvariant() switch
@@ -337,30 +322,6 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
         {
             _rateLock.Release();
         }
-    }
-
-    private static async ValueTask<int> ReadWithIdleTimeoutAsync(Stream stream, byte[] buffer, CancellationToken cancellationToken)
-    {
-        using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        idleCts.CancelAfter(TimeSpan.FromSeconds(45));
-        return await stream.ReadAsync(buffer, idleCts.Token);
-    }
-
-    private static Task ThrottleBytesAsync(int bytesRead, double bytesPerSecond, CancellationToken cancellationToken)
-    {
-        if (bytesRead <= 0)
-        {
-            return Task.CompletedTask;
-        }
-
-        double seconds = bytesRead / bytesPerSecond;
-
-        if (seconds < 0.005)
-        {
-            return Task.CompletedTask;
-        }
-
-        return Task.Delay(TimeSpan.FromSeconds(seconds), cancellationToken);
     }
 
     public void Dispose()
