@@ -239,6 +239,7 @@ public sealed class ContractRegistryTests : IDisposable
         Assert.All(chunks, c => Assert.StartsWith("Attachment 'smlouva.pdf' of contract 'Kupní smlouva':\n", c, StringComparison.Ordinal));
         Assert.All(chunks, c => Assert.DoesNotContain("\n\n", c, StringComparison.Ordinal));
         Assert.StartsWith("Článek 0:", chunks[0].Split('\n')[1], StringComparison.Ordinal);
+        Assert.Contains(chunks[1].Split('\n')[1][..40], chunks[0], StringComparison.Ordinal);
     }
 
     [Fact]

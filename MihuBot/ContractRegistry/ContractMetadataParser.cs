@@ -216,11 +216,11 @@ public static class ContractMetadataParser
     public const int MinMeaningfulAttachmentLetters = 200;
 
     /// <summary>
-    /// Splits extracted attachment text into embedding chunks of up to <paramref name="maxChunkTokens"/> tokens, each prefixed
-    /// with the file name and contract subject for context. Returns no chunks when the text doesn't carry a meaningful amount
-    /// of information (too few letters, or mostly symbols/digits as produced by failed OCR).
+    /// Splits extracted attachment text into ~10% overlapping embedding chunks of up to <paramref name="maxChunkTokens"/> tokens,
+    /// each prefixed with the file name and contract subject for context. Returns no chunks when the text doesn't carry a meaningful
+    /// amount of information (too few letters, or mostly symbols/digits as produced by failed OCR).
     /// </summary>
-    public static List<string> BuildAttachmentEmbeddingChunks(string? contractSubject, string fileName, string? extractedText, int maxChunkTokens = 512, int maxChunks = 64)
+    public static List<string> BuildAttachmentEmbeddingChunks(string? contractSubject, string fileName, string? extractedText, int maxChunkTokens = 1024, int maxChunks = 64)
     {
         if (string.IsNullOrWhiteSpace(extractedText))
         {
@@ -285,7 +285,16 @@ public static class ContractMetadataParser
                 chunks.Add(string.Concat(header, chunk));
             }
 
-            position += length;
+            if (length >= remaining.Length)
+            {
+                break;
+            }
+
+            // Start the next chunk ~10% before this one ended (on a word boundary) so text split across a boundary stays intact.
+            int overlapStart = length - (length / 10);
+            int nextSpace = remaining[overlapStart..length].IndexOf(' ');
+
+            position += nextSpace > 0 ? overlapStart + nextSpace : length;
         }
 
         return chunks;
