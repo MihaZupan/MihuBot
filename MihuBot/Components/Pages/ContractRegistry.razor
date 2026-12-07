@@ -871,6 +871,52 @@
                         }
                     </div>
                 </div>
+
+                @if (_canManage && _status is not null)
+                {
+                    <div class="card bg-dark border-secondary mb-3">
+                        <div class="card-header">Recent Attachment Timings</div>
+                        <div class="card-body">
+                            @if (_status.RecentAttachmentTimings.Count == 0)
+                            {
+                                <p class="text-muted mb-0">No attachment attempts recorded since startup.</p>
+                            }
+                            else
+                            {
+                                <div class="table-responsive">
+                                    <table class="table table-dark table-sm align-middle mb-0">
+                                        <thead>
+                                            <tr>
+                                                <th scope="col">Attachment</th>
+                                                <th scope="col">Finished (UTC)</th>
+                                                <th scope="col" class="text-end">Download (ms)</th>
+                                                <th scope="col" class="text-end">Upload (ms)</th>
+                                                <th scope="col" class="text-end">Extraction (ms)</th>
+                                                <th scope="col" class="text-end">Total (ms)</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            @foreach (ContractAttachmentTiming timing in _status.RecentAttachmentTimings)
+                                            {
+                                                <tr>
+                                                    <th scope="row" class="fw-normal text-break">
+                                                        @timing.FileName
+                                                        <div class="small text-muted text-nowrap">@timing.ContractId/@timing.AttachmentIndex · @(timing.Status?.ToString() ?? "Incomplete")</div>
+                                                    </th>
+                                                    <td class="text-nowrap">@timing.CompletedAtUtc.ToString("MM-dd HH:mm:ss")</td>
+                                                    <td class="text-end">@(timing.DownloadMs?.ToString("F1") ?? "—")</td>
+                                                    <td class="text-end">@(timing.UploadMs?.ToString("F1") ?? "—")</td>
+                                                    <td class="text-end">@(timing.ExtractionMs?.ToString("F1") ?? "—")</td>
+                                                    <td class="text-end">@timing.TotalMs.ToString("F1")</td>
+                                                </tr>
+                                            }
+                                        </tbody>
+                                    </table>
+                                </div>
+                            }
+                        </div>
+                    </div>
+                }
             </div>
 
             <div class="col-lg-7">

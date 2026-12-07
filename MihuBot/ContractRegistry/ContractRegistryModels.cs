@@ -278,9 +278,12 @@ public sealed record ContractRegistryStatus
     public bool IsAttachmentSyncRunning { get; init; }
     public string? AttachmentSyncProgress { get; init; }
     public string? LastAttachmentSyncError { get; init; }
+    public IReadOnlyList<ContractAttachmentTiming> RecentAttachmentTimings { get; init; } = [];
     public string? RuleBackfillProgress { get; init; }
     public bool SemanticAvailable { get; init; }
 }
+
+public sealed record ContractAttachmentTiming(long ContractId, int AttachmentIndex, string FileName, DateTimeOffset CompletedAtUtc, LocalAttachmentStatus? Status, double? DownloadMs, double? UploadMs, double? ExtractionMs, double TotalMs);
 
 public sealed record RegistryMonthManifest(int Month, string Url, long ExpectedBytes, string HashAlgorithm, string ExpectedHash, string Generated);
 

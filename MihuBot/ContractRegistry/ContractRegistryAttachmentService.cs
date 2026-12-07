@@ -17,6 +17,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
     public const string StorageContainerName = "contract-registry";
     private const long DefaultMaxAttachmentBytes = 50L * 1024 * 1024;
     private const int BacklogBatchSize = 50;
+    private const int RecentAttachmentTimingLimit = 10;
     private static readonly TimeSpan ExtractionTimeout = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan ContainerRetention = TimeSpan.FromDays(36500);
     private static readonly TimeSpan SyncInterval = TimeSpan.FromMinutes(5);
@@ -28,8 +29,10 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
     private readonly ServiceConfiguration _serviceConfiguration;
     private readonly AttachmentTextExtractionPipeline? _extractionPipeline;
     private readonly ILogger<ContractRegistryAttachmentService> _logger;
+    private readonly Logger _botLogger;
     private readonly SemaphoreSlim _syncLock = new(1, 1);
     private readonly SemaphoreSlim _extractCompareLock = new(2, 2);
+    private readonly Queue<ContractAttachmentTiming> _recentAttachmentTimings = new(RecentAttachmentTimingLimit);
 
     private static readonly HashSet<string> s_safeInlineExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -46,7 +49,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
     public string? SyncProgress => _syncProgress;
     public string? LastSyncError => _lastSyncError;
 
-    public ContractRegistryAttachmentService(ContractRegistryStore store, ContractRegistryRetentionStore retentionStore, ContractRegistryOfficialClient officialClient, StorageService storage, ServiceConfiguration serviceConfiguration, ILogger<ContractRegistryAttachmentService> logger, AttachmentTextExtractionPipeline? extractionPipeline = null)
+    public ContractRegistryAttachmentService(ContractRegistryStore store, ContractRegistryRetentionStore retentionStore, ContractRegistryOfficialClient officialClient, StorageService storage, ServiceConfiguration serviceConfiguration, ILogger<ContractRegistryAttachmentService> logger, Logger botLogger, AttachmentTextExtractionPipeline? extractionPipeline = null)
     {
         _store = store;
         _retentionStore = retentionStore;
@@ -55,6 +58,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
         _serviceConfiguration = serviceConfiguration;
         _extractionPipeline = extractionPipeline;
         _logger = logger;
+        _botLogger = botLogger;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -94,6 +98,16 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
 
     public Task<(int Count, long TotalBytes)> GetArchiveStatsAsync(CancellationToken cancellationToken) =>
         _store.GetArchivedAttachmentStatsAsync(cancellationToken);
+
+    internal ContractAttachmentTiming[] GetRecentAttachmentTimings()
+    {
+        lock (_recentAttachmentTimings)
+        {
+            ContractAttachmentTiming[] snapshot = _recentAttachmentTimings.ToArray();
+            Array.Reverse(snapshot);
+            return snapshot;
+        }
+    }
 
     public Task<Dictionary<long, int>> GetLocalAttachmentCountsAsync(IReadOnlyList<long> contractIds, CancellationToken cancellationToken) =>
         _store.GetLocalAttachmentCountsAsync(contractIds, cancellationToken);
@@ -327,10 +341,16 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
         }
 
         using TempFile tempFile = new("tmp");
+        long started = Stopwatch.GetTimestamp();
+        double? downloadMs = null;
+        double? uploadMs = null;
+        double? extractionMs = null;
+        LocalAttachmentStatus? status = null;
 
         try
         {
             DownloadedAttachmentResult download = await _officialClient.DownloadAttachmentAsync(source.UpstreamUrl, source.HashAlgorithm, source.HashValue, tempFile.Path, maxBytes, cancellationToken);
+            downloadMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
 
             if (download.Status == LocalAttachmentStatus.Downloaded)
             {
@@ -338,18 +358,23 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
 
                 // Upload before extracting text, so a file that trips up an extractor is still archived.
                 string storagePath = BuildStoragePath(source.FileName);
+                long uploadStarted = Stopwatch.GetTimestamp();
 
                 await using (FileStream fs = new(tempFile.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true))
                 {
                     await _storage.UploadAsync(StorageContainerName, storagePath, fs, cancellationToken);
                 }
 
+                uploadMs = Stopwatch.GetElapsedTime(uploadStarted).TotalMilliseconds;
+
                 bool saved = false;
                 LocalAttachmentRecord rec;
 
                 try
                 {
+                    long extractionStarted = Stopwatch.GetTimestamp();
                     (string? extractedText, string? extractedBy) = await TryExtractTextAsync(tempFile.Path, source.FileName, cancellationToken);
+                    extractionMs = Stopwatch.GetElapsedTime(extractionStarted).TotalMilliseconds;
 
                     rec = new LocalAttachmentRecord(
                         source.ContractId,
@@ -378,9 +403,11 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
 
                 if (!saved)
                 {
+                    status = LocalAttachmentStatus.NotArchived;
                     return rec with { Status = LocalAttachmentStatus.NotArchived, StoragePath = null, LocalUrl = null, LastError = "Upstream attachment changed during download." };
                 }
 
+                status = rec.Status;
                 return rec;
             }
             else
@@ -398,15 +425,36 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
                     download.Error);
 
                 await _store.SaveLocalAttachmentStateAsync(failed, source, cancellationToken);
+                status = failed.Status;
                 return failed;
             }
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
+            status = LocalAttachmentStatus.Failed;
             var failed = new LocalAttachmentRecord(source.ContractId, source.AttachmentIndex, source.FileName, LocalAttachmentStatus.Failed, null, null, null, null, null, ex.GetFullMessage());
             await _store.SaveLocalAttachmentStateAsync(failed, source, cancellationToken);
             return failed;
         }
+        finally
+        {
+            double totalMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            var timing = new ContractAttachmentTiming(source.ContractId, source.AttachmentIndex, source.FileName, DateTimeOffset.UtcNow, status, downloadMs, uploadMs, extractionMs, totalMs);
+
+            lock (_recentAttachmentTimings)
+            {
+                if (_recentAttachmentTimings.Count == RecentAttachmentTimingLimit)
+                {
+                    _recentAttachmentTimings.Dequeue();
+                }
+
+                _recentAttachmentTimings.Enqueue(timing);
+            }
+
+            _botLogger.DebugLog($"Contract registry attachment {source.ContractId}/{source.AttachmentIndex} processing: status {status?.ToString() ?? "incomplete"}, total {totalMs:F1} ms; stages (ms): download={FormatTiming(downloadMs)}, upload={FormatTiming(uploadMs)}, extraction={FormatTiming(extractionMs)}");
+        }
+
+        static string FormatTiming(double? elapsedMs) => elapsedMs is double value ? $"{value:F1}" : "n/a";
     }
 }
 

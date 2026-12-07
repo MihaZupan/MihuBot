@@ -73,6 +73,7 @@ public sealed class ContractRegistryService
             IsAttachmentSyncRunning = _attachmentService.IsSyncRunning,
             AttachmentSyncProgress = _attachmentService.SyncProgress,
             LastAttachmentSyncError = _attachmentService.LastSyncError,
+            RecentAttachmentTimings = _attachmentService.GetRecentAttachmentTimings(),
             RuleBackfillProgress = _backfillProgress,
             SemanticAvailable = _embeddingService.IsAvailable,
         };
