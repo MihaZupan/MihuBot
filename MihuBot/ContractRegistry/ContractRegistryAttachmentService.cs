@@ -18,7 +18,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
     private const long DefaultMaxAttachmentBytes = 50L * 1024 * 1024;
     private const int BacklogBatchSize = 50;
     private static readonly TimeSpan ContainerRetention = TimeSpan.FromDays(36500);
-    private static readonly TimeSpan SyncInterval = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan SyncInterval = TimeSpan.FromMinutes(5);
 
     private readonly ContractRegistryStore _store;
     private readonly ContractRegistryRetentionStore _retentionStore;
