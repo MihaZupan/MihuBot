@@ -201,7 +201,7 @@ public sealed class ContractRegistryEmbeddingService : BackgroundService
                 continue;
             }
 
-            string text = ContractMetadataParser.BuildEmbeddingText(item.Summary, item.Parties, [.. item.Attachments.Select(a => a.Source.FileName)], item.Note);
+            string text = ContractMetadataParser.BuildEmbeddingText(item.Summary, item.Parties, [.. item.Attachments.Select(a => a.Source.FileName)], item.Details);
 
             if (!string.IsNullOrWhiteSpace(text))
             {

@@ -147,7 +147,10 @@ public sealed record ContractAttachmentInfo
 public sealed record ContractAttachmentSource(long ContractId, int AttachmentIndex, string FileName, string? UpstreamUrl, string? HashValue);
 
 /// <summary>A queued contract loaded with everything needed to re-evaluate it against the retention rules.</summary>
-public sealed record ContractSyncItem(ContractSummary Summary, IReadOnlyList<ContractParty> Parties, IReadOnlyList<ContractSyncAttachment> Attachments, string? Note, string ContentHash, string? EmbeddedContentHash);
+public sealed record ContractSyncItem(ContractSummary Summary, IReadOnlyList<ContractParty> Parties, IReadOnlyList<ContractSyncAttachment> Attachments, ContractEmbeddingDetails Details, string ContentHash, string? EmbeddedContentHash);
+
+/// <summary>Contract metadata that's only needed to build the embedding text.</summary>
+public sealed record ContractEmbeddingDetails(ContractParty? Publisher, string? ApprovedBy, string? Note, string? PriceNotStatedReason, string? ProcurementNumber, string? LinkedContractSubject);
 
 public sealed record ContractSyncAttachment(ContractAttachmentSource Source, LocalAttachmentStatus Status, DateTimeOffset? NextAttemptAt, long? LocalSizeBytes);
 

@@ -133,7 +133,7 @@ public static class ContractMetadataParser
             attachments,
         }, s_indentedJsonOptions);
 
-    public static string BuildEmbeddingText(ContractSummary summary, IReadOnlyList<ContractParty> parties, IReadOnlyList<string> attachmentFileNames, string? note)
+    public static string BuildEmbeddingText(ContractSummary summary, IReadOnlyList<ContractParty> parties, IReadOnlyList<string> attachmentFileNames, ContractEmbeddingDetails details)
     {
         var sb = new StringBuilder();
 
@@ -142,39 +142,26 @@ public static class ContractMetadataParser
             sb.Append("Subject: ").AppendLine(summary.Subject.Trim());
         }
 
-        if (!string.IsNullOrWhiteSpace(summary.Publisher))
+        if (!string.IsNullOrWhiteSpace(summary.LinkedContractId))
         {
-            sb.Append("Publisher: ").Append(summary.Publisher.Trim());
+            sb.Append("Follows up on contract ").Append(summary.LinkedContractId);
 
-            if (!string.IsNullOrWhiteSpace(summary.PublisherIco))
+            if (!string.IsNullOrWhiteSpace(details.LinkedContractSubject))
             {
-                sb.Append(" (ICO ").Append(summary.PublisherIco.Trim()).Append(')');
+                sb.Append(": ").Append(details.LinkedContractSubject.Trim());
             }
 
             sb.AppendLine();
         }
 
-        if (parties.Count > 0)
+        if (details.Publisher is { } publisher)
         {
-            sb.Append("Counterparties: ");
+            AppendParty(sb, "Publisher", publisher);
+        }
 
-            for (int i = 0; i < parties.Count; i++)
-            {
-                if (i > 0)
-                {
-                    sb.Append(", ");
-                }
-
-                ContractParty p = parties[i];
-                sb.Append(p.Name ?? p.Ico ?? "Unknown");
-
-                if (!string.IsNullOrWhiteSpace(p.Ico) && !string.IsNullOrWhiteSpace(p.Name))
-                {
-                    sb.Append(" (ICO ").Append(p.Ico).Append(')');
-                }
-            }
-
-            sb.AppendLine();
+        foreach (ContractParty party in parties)
+        {
+            AppendParty(sb, "Counterparty", party);
         }
 
         decimal? effectiveValue = summary.ValueWithVatCzk ?? summary.ValueWithoutVatCzk;
@@ -182,6 +169,20 @@ public static class ContractMetadataParser
         if (effectiveValue.HasValue)
         {
             sb.Append("Value CZK: ").AppendLine(effectiveValue.Value.ToString("N2", CultureInfo.InvariantCulture));
+        }
+        else if (summary.ForeignCurrencyValue.HasValue && !string.IsNullOrWhiteSpace(summary.ForeignCurrency))
+        {
+            sb.Append("Value ").Append(summary.ForeignCurrency).Append(": ").AppendLine(summary.ForeignCurrencyValue.Value.ToString("N2", CultureInfo.InvariantCulture));
+        }
+
+        if (!string.IsNullOrWhiteSpace(details.PriceNotStatedReason))
+        {
+            sb.Append("Price not stated: ").AppendLine(details.PriceNotStatedReason.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(summary.Signed))
+        {
+            sb.Append("Signed: ").AppendLine(summary.Signed);
         }
 
         if (!string.IsNullOrWhiteSpace(summary.Published))
@@ -194,14 +195,24 @@ public static class ContractMetadataParser
             sb.Append("Reference: ").AppendLine(summary.Reference);
         }
 
+        if (!string.IsNullOrWhiteSpace(details.ProcurementNumber))
+        {
+            sb.Append("Procurement number: ").AppendLine(details.ProcurementNumber);
+        }
+
+        if (!string.IsNullOrWhiteSpace(details.ApprovedBy))
+        {
+            sb.Append("Approved by: ").AppendLine(details.ApprovedBy.Trim());
+        }
+
         if (attachmentFileNames.Count > 0)
         {
             sb.Append("Attachments: ").AppendLine(string.Join(", ", attachmentFileNames));
         }
 
-        if (!string.IsNullOrWhiteSpace(note))
+        if (!string.IsNullOrWhiteSpace(details.Note))
         {
-            sb.Append("Note: ").AppendLine(note.Trim());
+            sb.Append("Note: ").AppendLine(details.Note.Trim());
         }
 
         string text = sb.ToString().Trim();
@@ -221,7 +232,61 @@ public static class ContractMetadataParser
         return text;
     }
 
+    private static void AppendParty(StringBuilder sb, string role, ContractParty party)
+    {
+        sb.Append(role).Append(": ").Append(party.Name?.Trim() ?? party.Ico ?? "Unknown");
+
+        List<string> qualifiers = [];
+
+        if (!string.IsNullOrWhiteSpace(party.Ico) && !string.IsNullOrWhiteSpace(party.Name))
+        {
+            qualifiers.Add($"ICO {party.Ico}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(party.Type))
+        {
+            qualifiers.Add(GetPartyTypeName(party.Type));
+        }
+
+        if (ParseBool(party.IsPayer) == true)
+        {
+            qualifiers.Add("payer");
+        }
+
+        if (ParseBool(party.IsRecipient) == true)
+        {
+            qualifiers.Add("recipient");
+        }
+
+        if (qualifiers.Count > 0)
+        {
+            sb.Append(" (").AppendJoin(", ", qualifiers).Append(')');
+        }
+
+        if (!string.IsNullOrWhiteSpace(party.Department))
+        {
+            sb.Append("; Department: ").Append(party.Department.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(party.Address))
+        {
+            sb.Append("; Address: ").Append(party.Address.Trim());
+        }
+
+        sb.AppendLine();
+    }
+
     public const int MinMeaningfulAttachmentLetters = 200;
+
+    /// <summary>Describes an <c>identifikace</c> party type code; unknown codes are returned as-is.</summary>
+    public static string GetPartyTypeName(string type) => type switch
+    {
+        "PO" => "Legal entity",
+        "PFO" => "Sole trader",
+        "OVM" => "Public authority",
+        "FO" => "Individual",
+        _ => type
+    };
 
     /// <summary>
     /// Splits extracted attachment text into ~10% overlapping embedding chunks of up to <paramref name="maxChunkTokens"/> tokens,

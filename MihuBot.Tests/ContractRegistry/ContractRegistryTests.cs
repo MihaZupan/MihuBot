@@ -40,6 +40,25 @@ public sealed class ContractRegistryTests : IDisposable
     }
 
     [Fact]
+    public void BuildEmbeddingText_IncludesLinkedContractAndExtraDetails()
+    {
+        var summary = new ContractSummary { Subject = "Dodatek č. 3", LinkedContractId = "2207870", ForeignCurrency = "EUR", ForeignCurrencyValue = 4000m };
+        var publisher = new ContractParty { Name = "Policie ČR", Ico = "00007064", Department = "Odbor správy majetku", IsPayer = "1" };
+        ContractParty[] parties = [new() { Name = "Jan Novák", Ico = "12345678", Type = "PFO", IsRecipient = "1", Department = "Obchodní oddělení", Address = "Lhotecká 559/7, Praha 4" }];
+        var details = new ContractEmbeddingDetails(publisher, "Mgr. Pavel Bacík", null, "podléhá obchodnímu tajemství", "Z2025-054414", "Nebyt.prostor, Vyšní Lhoty");
+
+        string text = ContractMetadataParser.BuildEmbeddingText(summary, parties, [], details);
+
+        Assert.Contains("Follows up on contract 2207870: Nebyt.prostor, Vyšní Lhoty", text, StringComparison.Ordinal);
+        Assert.Contains("Publisher: Policie ČR (ICO 00007064, payer); Department: Odbor správy majetku", text, StringComparison.Ordinal);
+        Assert.Contains("Counterparty: Jan Novák (ICO 12345678, Sole trader, recipient); Department: Obchodní oddělení; Address: Lhotecká 559/7, Praha 4", text, StringComparison.Ordinal);
+        Assert.Contains("Value EUR: 4,000.00", text, StringComparison.Ordinal);
+        Assert.Contains("Price not stated: podléhá obchodnímu tajemství", text, StringComparison.Ordinal);
+        Assert.Contains("Procurement number: Z2025-054414", text, StringComparison.Ordinal);
+        Assert.Contains("Approved by: Mgr. Pavel Bacík", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ContractMetadataParser_ParsesXmlIncludingNestedForeignCurrencyAndParties()
     {
         XElement xml = XElement.Parse("""

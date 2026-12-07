@@ -410,20 +410,7 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         }
 
         ContractSummary summary = ToSummary(row);
-
-        ContractParty? publisherDetail = !string.IsNullOrWhiteSpace(row.Publisher) || !string.IsNullOrWhiteSpace(row.PublisherIco)
-            ? new ContractParty
-            {
-                Name = row.Publisher,
-                Ico = row.PublisherIco,
-                DataBox = row.PublisherDataBox,
-                Address = row.PublisherAddress,
-                Department = row.PublisherDepartment,
-                IsRecipient = row.PublisherIsRecipient,
-                IsPayer = row.PublisherIsPayer,
-            }
-            : null;
-
+        ContractParty? publisherDetail = ToPublisher(row);
         List<ContractParty> parties = [.. row.Parties.OrderBy(p => p.PartyIndex).Select(ToParty)];
 
         List<ContractAttachmentInfo> attachments = row.Attachments
@@ -666,6 +653,18 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             .AsSplitQuery()
             .ToListAsync(cancellationToken);
 
+        string[] linkedContractIds = [.. rows.Select(r => r.LinkedContractId).OfType<string>().Distinct()];
+
+        // Subject of each linked contract's current version, or its latest one if none is current.
+        Dictionary<string, string> linkedSubjects = (await db.Contracts.AsNoTracking()
+            .Where(c => linkedContractIds.Contains(c.ContractId))
+            .OrderBy(c => c.Active == true ? 0 : 1)
+            .ThenByDescending(c => c.Id)
+            .Select(c => new { c.ContractId, c.Subject })
+            .ToListAsync(cancellationToken))
+            .DistinctBy(c => c.ContractId)
+            .ToDictionary(c => c.ContractId, c => c.Subject);
+
         return [.. rows.Select(row => new ContractSyncItem(
             ToSummary(row),
             [.. row.Parties.OrderBy(p => p.PartyIndex).Select(ToParty)],
@@ -674,7 +673,13 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
                 (LocalAttachmentStatus)a.LocalStatus,
                 a.NextAttemptAt,
                 a.LocalSizeBytes))],
-            row.Note,
+            new ContractEmbeddingDetails(
+                ToPublisher(row),
+                row.ApprovedBy,
+                row.Note,
+                row.PriceNotStatedReason,
+                row.ProcurementNumber,
+                row.LinkedContractId is not null ? linkedSubjects.GetValueOrDefault(row.LinkedContractId) : null),
             row.ContentHash,
             row.Embedding?.ContentHash))];
     }
@@ -1366,6 +1371,20 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         IsPayer = p.IsPayer,
         Type = p.Type,
     };
+
+    private static ContractParty? ToPublisher(CrContractEntry c) =>
+        !string.IsNullOrWhiteSpace(c.Publisher) || !string.IsNullOrWhiteSpace(c.PublisherIco)
+            ? new ContractParty
+            {
+                Name = c.Publisher,
+                Ico = c.PublisherIco,
+                DataBox = c.PublisherDataBox,
+                Address = c.PublisherAddress,
+                Department = c.PublisherDepartment,
+                IsRecipient = c.PublisherIsRecipient,
+                IsPayer = c.PublisherIsPayer,
+            }
+            : null;
 
     private static ContractSummary ToSummary(CrContractEntry c) => new()
     {

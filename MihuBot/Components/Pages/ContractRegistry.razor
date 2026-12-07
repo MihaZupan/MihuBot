@@ -197,7 +197,7 @@
                                             <strong>@(party.Name ?? "(Unnamed)")</strong>
                                             @if (!string.IsNullOrWhiteSpace(party.Type))
                                             {
-                                                <span class="badge bg-secondary ms-1" title="@party.Type">@FormatPartyType(party.Type)</span>
+                                                <span class="badge bg-secondary ms-1" title="@party.Type">@ContractMetadataParser.GetPartyTypeName(party.Type)</span>
                                             }
                                         </div>
                                         <div class="small text-muted">
@@ -1414,15 +1414,6 @@
         true => "Current",
         false => "Historical",
         null => "Unspecified"
-    };
-
-    private static string FormatPartyType(string type) => type switch
-    {
-        "PO" => "Legal entity",
-        "PFO" => "Sole trader",
-        "OVM" => "Public authority",
-        "FO" => "Individual",
-        _ => type
     };
 
     private static string FormatBytes(long bytes)
