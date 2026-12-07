@@ -56,7 +56,6 @@ public static class ContractMetadataParser
             ContractParty party = ReadXmlParty(partyEl);
             parties.Add(party);
             AddIfPresent(partyTokens, party.Ico);
-            AddIfPresent(partyTokens, party.Name);
             AddIfPresent(partyTokens, party.DataBox);
         }
 
@@ -72,7 +71,7 @@ public static class ContractMetadataParser
             string? hashVal = hashEl?.Value?.Trim();
             string? upstreamUrl = ChildText(att, "odkaz");
 
-            attachments.Add(new ParsedAttachment(i, fileName, hashAlg, hashVal, upstreamUrl));
+            attachments.Add(new ParsedAttachment(fileName, hashAlg, hashVal, upstreamUrl));
             attachmentNames.Add(fileName);
         }
 
@@ -84,8 +83,6 @@ public static class ContractMetadataParser
             : $"hash:{contentHash[..24]}";
 
         string searchText = BuildSearchText(
-            subject,
-            publisherName,
             partyTokens,
             [contractId, effectiveVersionId, publisherIco, reference, publisherDataBox, procurementNumber],
             attachmentNames,
@@ -115,6 +112,9 @@ public static class ContractMetadataParser
             LinkedContractId = linkedContractId,
             Parties = parties,
             Attachments = attachments,
+            PublisherSearchText = TextNormalization.ToSearchText(publisherName),
+            PartySearchText = BuildPartySearchText(parties),
+            SubjectSearchText = TextNormalization.ToSearchText(subject),
             SearchText = searchText,
             ContentHash = contentHash,
         };
@@ -410,11 +410,12 @@ public static class ContractMetadataParser
         Type = TrimmedChildText(element, "identifikace"),
     };
 
-    public static string BuildSearchText(string? subject, string? publisher, IEnumerable<string> partyTokens, IEnumerable<string?> identifiers, IEnumerable<string> attachmentNames, IEnumerable<string?> notes)
+    public static string BuildPartySearchText(IEnumerable<ContractParty> parties) => TextNormalization.ToSearchText(string.Join(' ', parties.Select(p => p.Name)));
+
+    /// <summary>Builds the normalized text of the searchable fields without their own weight in the search vector (publisher, party names and subject have their own).</summary>
+    public static string BuildSearchText(IEnumerable<string> partyTokens, IEnumerable<string?> identifiers, IEnumerable<string> attachmentNames, IEnumerable<string?> notes)
     {
         var parts = new List<string>();
-        AddIfPresent(parts, subject);
-        AddIfPresent(parts, publisher);
 
         foreach (string token in partyTokens)
         {

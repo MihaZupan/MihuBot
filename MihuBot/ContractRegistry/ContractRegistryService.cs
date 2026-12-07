@@ -32,6 +32,10 @@ public sealed class ContractRegistryService
     private readonly SemaphoreSlim _backfillLock = new(1, 1);
     private volatile string? _backfillProgress;
 
+    // Searches and entity summaries over the full registry are expensive (keyword searches also get a large work_mem), so only a few
+    // run at once; the rest wait.
+    private readonly SemaphoreSlim _searchLimiter = new(4, 4);
+
     public bool SemanticAvailable => _embeddingService.IsAvailable;
 
     public ContractRegistryService(ContractRegistryStore store, ContractRegistryRetentionStore retentionStore, ContractRegistryAttachmentService attachmentService, ContractRegistrySyncService syncService, ContractRegistryEmbeddingService embeddingService, HybridCache cache, ILogger<ContractRegistryService> logger)
@@ -81,7 +85,7 @@ public sealed class ContractRegistryService
         // Keyword searches over the full registry can take seconds; reuse recent results for reloads and back navigation.
         return await _cache.GetOrCreateAsync(
             $"{nameof(ContractRegistryService)}/{nameof(SearchAsync)}/{JsonSerializer.Serialize(request).GetUtf8Sha3_512HashBase64Url()}",
-            async cancellationToken => await SearchCoreAsync(request, cancellationToken),
+            cancellationToken => RunLimitedAsync(cancellationToken => SearchCoreAsync(request, cancellationToken), cancellationToken),
             s_searchCacheOptions,
             [SearchCacheTag],
             cancellationToken);
@@ -160,8 +164,41 @@ public sealed class ContractRegistryService
         };
     }
 
-    public Task<ContractEntitySummary?> GetEntitySummaryAsync(string ico, bool asPublisher, CancellationToken cancellationToken) =>
-        _store.GetEntitySummaryAsync(ico, asPublisher, cancellationToken);
+    public async Task<LocalAttachmentRecord?> GetArchivedAttachmentAsync(long contractId, int attachmentIndex, CancellationToken cancellationToken)
+    {
+        Dictionary<int, LocalAttachmentRecord> attachments = await _store.GetLocalAttachmentsForContractAsync(contractId, cancellationToken);
+        return attachments.GetValueOrDefault(attachmentIndex) is { LocalUrl: not null } attachment ? attachment : null;
+    }
+
+    public async Task<ContractEntitySummary?> GetEntitySummaryAsync(string ico, bool asPublisher, CancellationToken cancellationToken)
+    {
+        ico = TextNormalization.NormalizeIco(ico);
+
+        if (ico.Length == 0)
+        {
+            return null;
+        }
+
+        return await _cache.GetOrCreateAsync(
+            $"{nameof(ContractRegistryService)}/{nameof(GetEntitySummaryAsync)}/{ico}/{asPublisher}",
+            cancellationToken => RunLimitedAsync(cancellationToken => _store.GetEntitySummaryAsync(ico, asPublisher, cancellationToken), cancellationToken),
+            s_searchCacheOptions,
+            cancellationToken: cancellationToken);
+    }
+
+    private async ValueTask<T> RunLimitedAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken cancellationToken)
+    {
+        await _searchLimiter.WaitAsync(cancellationToken);
+
+        try
+        {
+            return await work(cancellationToken);
+        }
+        finally
+        {
+            _searchLimiter.Release();
+        }
+    }
 
     public Task<IReadOnlyList<AttachmentExtractionResult>> CompareAttachmentExtractorsAsync(long contractId, int attachmentIndex, CancellationToken cancellationToken) =>
         _attachmentService.CompareExtractorsAsync(contractId, attachmentIndex, cancellationToken);
@@ -406,29 +443,21 @@ public sealed class ContractRegistryService
             .Select(kv => byId[kv.Key])
             .ToList();
 
-        List<ContractSummary> pageItems;
-        bool hasMore;
+        List<ContractSummary> pageItems = fused.Skip(offset).Take(pageSize).ToList();
+        bool hasMore = fused.Count > offset + pageSize || fts.HasMore;
 
-        if (offset < fused.Count)
+        if (pageItems.Count < pageSize && fts.HasMore)
         {
-            pageItems = fused.Skip(offset).Take(pageSize).ToList();
-            hasMore = fused.Count > offset + pageSize || fts.HasMore;
-        }
-        else if (fts.HasMore)
-        {
-            // Past the fused window: page through the remaining keyword matches, skipping any already shown via vector hits.
+            // Past the fused window, continue with the remaining keyword matches. The vector-only hits already shown are excluded in the
+            // database: they can only rank after the keyword window, so the keyword results then continue right after it without gaps.
             ContractSearchRequest continuation = CloneAsFtsRequest(request);
-            continuation.PageSize = pageSize;
-            continuation.Offset = fts.Entries.Count + (offset - fused.Count);
+            continuation.PageSize = pageSize - pageItems.Count;
+            continuation.Offset = fts.Entries.Count + Math.Max(0, offset - fused.Count);
+            continuation.ExcludeIds = [.. byId.Keys.Except(fts.Entries.Select(e => e.Id))];
 
             ContractSearchResponse rest = await _store.SearchAsync(continuation, filterRule, cancellationToken);
-            pageItems = rest.Entries.Where(e => !byId.ContainsKey(e.Id)).ToList();
+            pageItems.AddRange(rest.Entries);
             hasMore = rest.HasMore;
-        }
-        else
-        {
-            pageItems = [];
-            hasMore = false;
         }
 
         IReadOnlyList<ContractSummary> enriched = await EnrichSummariesAsync(pageItems, allRules, cancellationToken);
@@ -509,14 +538,10 @@ public sealed class ContractRegistryService
             return false;
         }
 
-        if (!string.IsNullOrWhiteSpace(request.Publisher))
+        // Name filters match words like the keyword search filters on the publisher/party fields do.
+        if (!string.IsNullOrWhiteSpace(request.Publisher) && !TextNormalization.MatchesAllTerms(s.Publisher, request.Publisher))
         {
-            string needle = TextNormalization.FoldDiacritics(request.Publisher.Trim());
-
-            if (string.IsNullOrEmpty(s.Publisher) || !TextNormalization.FoldDiacritics(s.Publisher).Contains(needle, StringComparison.Ordinal))
-            {
-                return false;
-            }
+            return false;
         }
 
         string partyIco = TextNormalization.NormalizeIco(request.PartyIco);
@@ -526,14 +551,9 @@ public sealed class ContractRegistryService
             return false;
         }
 
-        if (!string.IsNullOrWhiteSpace(request.Party))
+        if (!string.IsNullOrWhiteSpace(request.Party) && !TextNormalization.MatchesAllTerms(string.Join(' ', parties?.Select(p => p.Name) ?? []), request.Party))
         {
-            string needle = TextNormalization.FoldDiacritics(request.Party.Trim());
-
-            if (parties is null || !parties.Any(p => !string.IsNullOrEmpty(p.Name) && TextNormalization.FoldDiacritics(p.Name).Contains(needle, StringComparison.Ordinal)))
-            {
-                return false;
-            }
+            return false;
         }
 
         if (!string.IsNullOrWhiteSpace(request.ContractId) && !string.Equals(s.ContractId, request.ContractId.Trim(), StringComparison.Ordinal))

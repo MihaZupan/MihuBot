@@ -16,7 +16,6 @@ public sealed class ContractRegistrySyncService : BackgroundService
     private readonly ContractRegistryStore _store;
     private readonly ContractRegistryRetentionStore _retentionStore;
     private readonly ContractRegistryOfficialClient _client;
-    private readonly ContractRegistryAttachmentService _attachmentService;
     private readonly ServiceConfiguration _serviceConfiguration;
     private readonly ILogger<ContractRegistrySyncService> _logger;
     private readonly SemaphoreSlim _syncLock = new(1, 1);
@@ -29,12 +28,11 @@ public sealed class ContractRegistrySyncService : BackgroundService
     public string? Progress => _progress;
     public string? LastError => _lastError;
 
-    public ContractRegistrySyncService(ContractRegistryStore store, ContractRegistryRetentionStore retentionStore, ContractRegistryOfficialClient client, ContractRegistryAttachmentService attachmentService, ServiceConfiguration serviceConfiguration, ILogger<ContractRegistrySyncService> logger)
+    public ContractRegistrySyncService(ContractRegistryStore store, ContractRegistryRetentionStore retentionStore, ContractRegistryOfficialClient client, ServiceConfiguration serviceConfiguration, ILogger<ContractRegistrySyncService> logger)
     {
         _store = store;
         _retentionStore = retentionStore;
         _client = client;
-        _attachmentService = attachmentService;
         _serviceConfiguration = serviceConfiguration;
         _logger = logger;
     }
@@ -98,7 +96,6 @@ public sealed class ContractRegistrySyncService : BackgroundService
             if (pending.Count == 0)
             {
                 _progress = $"Up to date ({months.Count} months).";
-                return;
             }
 
             int completed = 0;
@@ -124,7 +121,6 @@ public sealed class ContractRegistrySyncService : BackgroundService
 
                     IAsyncEnumerable<ParsedContractRecord> stream = ContractRegistryOfficialClient.StreamDumpRecordsAsync(tempFile.Path, manifest.Month, cancellationToken);
                     MonthSyncResult result = await _store.UpsertMonthWithSoftDeleteAsync(manifest.Month, manifest.ExpectedHash, stream, _retentionStore.GetRules(), cancellationToken);
-                    await _attachmentService.DeleteBlobsAsync(result.DetachedStoragePaths, cancellationToken);
 
                     completed++;
                     _progress = $"Synced month {manifest.Month}: +{result.Inserted} new, ~{result.Updated} updated, {result.SoftDeleted} preserved deleted ({completed}/{pending.Count}).";
@@ -138,7 +134,14 @@ public sealed class ContractRegistrySyncService : BackgroundService
                 }
             }
 
-            if (completed > 0)
+            int backfilled = await _store.BackfillDeletedContractSearchFieldsAsync(cancellationToken);
+
+            if (backfilled > 0)
+            {
+                _logger.LogInformation("ContractRegistry filled the search fields of {Count} contracts deleted upstream", backfilled);
+            }
+
+            if (completed > 0 || backfilled > 0)
             {
                 await VacuumAsync(cancellationToken);
             }

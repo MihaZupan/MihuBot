@@ -161,12 +161,20 @@ public sealed class ContractRegistryEmbeddingService : BackgroundService
             await ThrottleAsync(tokens, cancellationToken);
         }
 
-        foreach (AttachmentContentEmbeddingCandidate candidate in attachmentCandidates)
+        if (attachmentCandidates.Count > 0)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            // Attachment content is only embedded for contracts matching an embedding rule; for the rest, existing chunks are removed.
+            IReadOnlyList<ContractSyncItem> contracts = await _store.GetContractsForSyncAsync([.. attachmentCandidates.Select(c => c.ContractId).Distinct()], cancellationToken);
+            List<RetentionRule> rules = GetEmbeddingRules();
+            HashSet<long> embeddable = [.. contracts.Where(c => MatchesAnyRule(rules, c)).Select(c => c.Summary.Id)];
 
-            int tokens = await EmbedAttachmentContentAsync(collection, candidate, cancellationToken);
-            await ThrottleAsync(tokens, cancellationToken);
+            foreach (AttachmentContentEmbeddingCandidate candidate in attachmentCandidates)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                int tokens = await EmbedAttachmentContentAsync(collection, candidate, embeddable.Contains(candidate.ContractId), cancellationToken);
+                await ThrottleAsync(tokens, cancellationToken);
+            }
         }
 
         return true;
@@ -175,19 +183,23 @@ public sealed class ContractRegistryEmbeddingService : BackgroundService
     /// <summary>Embeds queued contracts matching an embedding rule and removes the embeddings of ones that no longer match any.</summary>
     private async Task<int> EmbedContractsAsync(VectorStoreCollection<Guid, ContractRegistrySemanticRecord> collection, List<CrBacklogEntry> backlog, CancellationToken cancellationToken)
     {
-        List<RetentionRule> rules = [.. _retentionStore.GetRules().Where(r => r.Enabled && r.SyncEmbeddings && r.HasAnyCriteria)];
+        List<RetentionRule> rules = GetEmbeddingRules();
         Dictionary<long, bool> forced = backlog.ToDictionary(b => b.ContractId, b => b.Force);
         IReadOnlyList<ContractSyncItem> items = await _store.GetContractsForSyncAsync([.. forced.Keys], cancellationToken);
 
         var toEmbed = new List<(long ContractId, string ContentHash, string Text)>();
         var toRemove = new List<long>();
+        var matching = new List<long>();
+        var nonMatching = new List<long>();
 
         foreach (ContractSyncItem item in items)
         {
             long contractId = item.Summary.Id;
 
-            if (!rules.Any(r => RetentionRuleMatcher.Matches(r, item.Summary, item.Parties)))
+            if (!MatchesAnyRule(rules, item))
             {
+                nonMatching.Add(contractId);
+
                 if (item.EmbeddedContentHash is not null)
                 {
                     toRemove.Add(contractId);
@@ -196,12 +208,14 @@ public sealed class ContractRegistryEmbeddingService : BackgroundService
                 continue;
             }
 
+            matching.Add(contractId);
+
             if (!forced[contractId] && string.Equals(item.EmbeddedContentHash, item.ContentHash, StringComparison.Ordinal))
             {
                 continue;
             }
 
-            string text = ContractMetadataParser.BuildEmbeddingText(item.Summary, item.Parties, [.. item.Attachments.Select(a => a.Source.FileName)], item.Details);
+            string text = ContractMetadataParser.BuildEmbeddingText(item.Summary, item.Parties, [.. item.Attachments.Where(a => !a.RemovedUpstream).Select(a => a.Source.FileName)], item.Details);
 
             if (!string.IsNullOrWhiteSpace(text))
             {
@@ -236,13 +250,18 @@ public sealed class ContractRegistryEmbeddingService : BackgroundService
             await _store.RemoveEmbeddingsAsync([.. toRemove], cancellationToken);
         }
 
+        await _store.QueueAttachmentContentEmbeddingAsync([.. matching], [.. nonMatching], cancellationToken);
         await _store.CompleteBacklogAsync(ContractBacklogQueue.Embeddings, backlog, cancellationToken);
         return tokens;
     }
 
-    private async Task<int> EmbedAttachmentContentAsync(VectorStoreCollection<Guid, ContractRegistrySemanticRecord> collection, AttachmentContentEmbeddingCandidate candidate, CancellationToken cancellationToken)
+    private List<RetentionRule> GetEmbeddingRules() => [.. _retentionStore.GetRules().Where(r => r.Enabled && r.SyncEmbeddings && r.HasAnyCriteria)];
+
+    private static bool MatchesAnyRule(List<RetentionRule> rules, ContractSyncItem item) => rules.Any(r => RetentionRuleMatcher.Matches(r, item.Summary, item.Parties));
+
+    private async Task<int> EmbedAttachmentContentAsync(VectorStoreCollection<Guid, ContractRegistrySemanticRecord> collection, AttachmentContentEmbeddingCandidate candidate, bool embed, CancellationToken cancellationToken)
     {
-        List<string> chunks = ContractMetadataParser.BuildAttachmentEmbeddingChunks(candidate.ContractSubject, candidate.FileName, candidate.ExtractedText);
+        List<string> chunks = embed ? ContractMetadataParser.BuildAttachmentEmbeddingChunks(candidate.ContractSubject, candidate.FileName, candidate.ExtractedText) : [];
         int tokens = 0;
 
         if (chunks.Count > 0)
@@ -264,7 +283,7 @@ public sealed class ContractRegistryEmbeddingService : BackgroundService
             await collection.UpsertAsync(records, cancellationToken);
         }
 
-        // Remove chunks left over from a previous (longer) version of the text, or all chunks once the text is gone or no longer meaningful.
+        // Remove chunks left over from a previous (longer) version of the text, or all chunks once the text is gone, no longer meaningful or shouldn't be embedded.
         if (candidate.PreviousChunkCount > chunks.Count)
         {
             Guid[] stale = [.. Enumerable.Range(chunks.Count, candidate.PreviousChunkCount - chunks.Count)

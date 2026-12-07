@@ -69,6 +69,29 @@ public static partial class TextNormalization
     // Prefix-matching very short terms ("a:*", "po:*") expands to huge parts of the GIN index, so only longer terms get a prefix match.
     public static string ToTsQueryTerm(string term) => term.Length >= 3 ? $"{term}:*" : term;
 
+    /// <summary>Like <see cref="ToTsQueryTerm(string)"/>, but only matches words from the field with the given <see cref="SearchWeights"/> weight.</summary>
+    public static string ToTsQueryTerm(string term, char weight) => term.Length >= 3 ? $"{term}:*{weight}" : $"{term}:{weight}";
+
+    /// <summary>
+    /// Whether every term of <paramref name="query"/> matches a word of <paramref name="text"/>, mirroring the <c>tsquery</c> built from
+    /// <see cref="ToTsQueryTerm(string)"/>: longer terms match word prefixes, short ones whole words. A query without terms never matches.
+    /// </summary>
+    public static bool MatchesAllTerms(string? text, string? query)
+    {
+        string[] terms = ExtractSearchTerms(query);
+
+        if (terms.Length == 0)
+        {
+            return false;
+        }
+
+        string[] words = ToSearchText(text).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+        return terms.All(term => words.Any(word => term.Length >= 3
+            ? word.StartsWith(term, StringComparison.Ordinal)
+            : string.Equals(word, term, StringComparison.Ordinal)));
+    }
+
     /// <summary>
     /// Folds diacritics and reduces the text to the same words <see cref="ExtractSearchTerms"/> produces, separated by spaces.
     /// PostgreSQL's parser would otherwise keep tokens such as "a.s.", "s.r.o." or "file-name.pdf" intact, which query terms never match.

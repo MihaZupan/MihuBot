@@ -17,6 +17,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
     public const string StorageContainerName = "contract-registry";
     private const long DefaultMaxAttachmentBytes = 50L * 1024 * 1024;
     private const int BacklogBatchSize = 50;
+    private static readonly TimeSpan ExtractionTimeout = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan ContainerRetention = TimeSpan.FromDays(36500);
     private static readonly TimeSpan SyncInterval = TimeSpan.FromMinutes(5);
 
@@ -143,7 +144,8 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
                     if (itemsById.TryGetValue(entry.ContractId, out ContractSyncItem? item) &&
                         rules.Where(r => RetentionRuleMatcher.Matches(r, item.Summary, item.Parties)).Max(r => r.MaxAttachmentSizeBytes ?? (long?)DefaultMaxAttachmentBytes) is long maxBytes)
                     {
-                        foreach (ContractSyncAttachment attachment in item.Attachments)
+                        // Files removed upstream can't be downloaded anymore; any copy archived before then is kept.
+                        foreach (ContractSyncAttachment attachment in item.Attachments.Where(a => !a.RemovedUpstream))
                         {
                             if (!AttachmentRetryPolicy.IsEligible(attachment.Status, attachment.NextAttemptAt, attachment.LocalSizeBytes, maxBytes, entry.Force, now))
                             {
@@ -187,7 +189,8 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
             .Where(r => r.Enabled && r.DownloadAttachments && r.HasAnyCriteria)
             .ToList();
 
-        IReadOnlyList<LocalAttachmentRecord> downloaded = await _store.GetDownloadedAttachmentsAsync(cancellationToken);
+        // Copies that can't be downloaded again (removed or deleted upstream) are never pruned.
+        IReadOnlyList<LocalAttachmentRecord> downloaded = await _store.GetRedownloadableArchivedAttachmentsAsync(cancellationToken);
 
         if (downloaded.Count == 0)
         {
@@ -198,7 +201,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
         IReadOnlyDictionary<long, ContractSummary> summaries = await _store.GetSummariesByIdsAsync(distinctContractIds, cancellationToken);
         IReadOnlyDictionary<long, IReadOnlyList<ContractParty>> partiesByContract = await _store.GetPartiesByContractIdsAsync(distinctContractIds, cancellationToken);
 
-        List<(long ContractId, int AttachmentIndex)> toRemove = [];
+        List<LocalAttachmentRecord> toRemove = [];
 
         foreach (LocalAttachmentRecord item in downloaded)
         {
@@ -208,7 +211,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
 
             if (!stillMatched)
             {
-                toRemove.Add((item.ContractId, item.AttachmentIndex));
+                toRemove.Add(item);
             }
         }
 
@@ -220,11 +223,10 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
         IReadOnlyList<string> clearedStoragePaths = await _store.ClearLocalAttachmentStatesAsync(toRemove, cancellationToken);
         await DeleteBlobsAsync(clearedStoragePaths, cancellationToken);
 
-        return toRemove.Count;
+        return clearedStoragePaths.Count;
     }
 
-    /// <summary>Deletes blobs whose attachment rows no longer reference them (e.g. after an upstream file was replaced or removed).</summary>
-    public async Task DeleteBlobsAsync(IEnumerable<string> storagePaths, CancellationToken cancellationToken)
+    private async Task DeleteBlobsAsync(IEnumerable<string> storagePaths, CancellationToken cancellationToken)
     {
         foreach (string storagePath in storagePaths)
         {
@@ -289,6 +291,32 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
         _containerReady = true;
     }
 
+    private async Task<(string? Text, string? ExtractedBy)> TryExtractTextAsync(string filePath, string fileName, CancellationToken cancellationToken)
+    {
+        if (_extractionPipeline is null)
+        {
+            return (null, null);
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(ExtractionTimeout);
+
+        try
+        {
+            AttachmentExtractionResult extracted = await _extractionPipeline.ExtractBestAsync(filePath, fileName, timeoutCts.Token);
+
+            // PostgreSQL text columns reject NUL characters, which PDF/plain-text extraction can produce.
+            return extracted.Success && !string.IsNullOrWhiteSpace(extracted.Text)
+                ? (extracted.Text.Replace("\0", string.Empty, StringComparison.Ordinal), extracted.ExtractorName)
+                : (null, null);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("ContractRegistry text extraction of '{FileName}' timed out after {Timeout}", fileName, ExtractionTimeout);
+            return (null, null);
+        }
+    }
+
     private async Task<LocalAttachmentRecord> DownloadAndStoreAttachmentAsync(ContractAttachmentSource source, long maxBytes, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(source.UpstreamUrl))
@@ -302,42 +330,14 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
 
         try
         {
-            DownloadedAttachmentResult download = await _officialClient.DownloadAttachmentAsync(source.UpstreamUrl, tempFile.Path, maxBytes, cancellationToken);
+            DownloadedAttachmentResult download = await _officialClient.DownloadAttachmentAsync(source.UpstreamUrl, source.HashAlgorithm, source.HashValue, tempFile.Path, maxBytes, cancellationToken);
 
-            if (download.Status == LocalAttachmentStatus.Downloaded && !string.IsNullOrEmpty(download.Sha512Hex))
+            if (download.Status == LocalAttachmentStatus.Downloaded)
             {
                 await EnsureContainerReadyAsync(cancellationToken);
 
+                // Upload before extracting text, so a file that trips up an extractor is still archived.
                 string storagePath = BuildStoragePath(source.FileName);
-
-                string? extractedText = null;
-                string? extractedBy = null;
-
-                if (_extractionPipeline is not null)
-                {
-                    AttachmentExtractionResult extracted = await _extractionPipeline.ExtractBestAsync(tempFile.Path, source.FileName, cancellationToken);
-
-                    if (extracted.Success && !string.IsNullOrWhiteSpace(extracted.Text))
-                    {
-                        // PostgreSQL text columns reject NUL characters, which PDF/plain-text extraction can produce.
-                        extractedText = extracted.Text.Replace("\0", string.Empty, StringComparison.Ordinal);
-                        extractedBy = extracted.ExtractorName;
-                    }
-                }
-
-                var rec = new LocalAttachmentRecord(
-                    source.ContractId,
-                    source.AttachmentIndex,
-                    source.FileName,
-                    LocalAttachmentStatus.Downloaded,
-                    storagePath,
-                    GetPublicStorageUrl(storagePath),
-                    download.SizeBytes,
-                    download.ContentType,
-                    DateTimeOffset.UtcNow,
-                    null,
-                    extractedText,
-                    extractedBy);
 
                 await using (FileStream fs = new(tempFile.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true))
                 {
@@ -345,9 +345,26 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
                 }
 
                 bool saved = false;
+                LocalAttachmentRecord rec;
 
                 try
                 {
+                    (string? extractedText, string? extractedBy) = await TryExtractTextAsync(tempFile.Path, source.FileName, cancellationToken);
+
+                    rec = new LocalAttachmentRecord(
+                        source.ContractId,
+                        source.AttachmentIndex,
+                        source.FileName,
+                        LocalAttachmentStatus.Downloaded,
+                        storagePath,
+                        GetPublicStorageUrl(storagePath),
+                        download.SizeBytes,
+                        download.ContentType,
+                        DateTimeOffset.UtcNow,
+                        null,
+                        extractedText,
+                        extractedBy);
+
                     saved = await _store.SaveLocalAttachmentStateAsync(rec, source, cancellationToken);
                 }
                 finally

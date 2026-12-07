@@ -15,6 +15,9 @@ namespace MihuBot.ContractRegistry;
 /// </summary>
 public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbContext> dbFactory)
 {
+    // Serializes month imports with pruning, so pruning never removes a copy that an in-progress import marks as removed or deleted upstream.
+    private readonly SemaphoreSlim _importLock = new(1, 1);
+
     public async Task<ContractRegistryStoreStats> GetStoreStatsAsync(CancellationToken cancellationToken)
     {
         await using ContractRegistryDbContext db = await dbFactory.CreateDbContextAsync(cancellationToken);
@@ -64,17 +67,11 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         IQueryable<CrContractEntry> query = db.Contracts.AsNoTracking();
 
         List<string> contentTerms = [.. TextNormalization.ExtractSearchTerms(request.Query).Select(TextNormalization.ToTsQueryTerm)];
-        List<string> entityTerms = [];
-
-        foreach (string term in TextNormalization.ExtractSearchTerms(request.Publisher))
-        {
-            entityTerms.Add(TextNormalization.ToTsQueryTerm(term));
-        }
-
-        foreach (string term in TextNormalization.ExtractSearchTerms(request.Party))
-        {
-            entityTerms.Add(TextNormalization.ToTsQueryTerm(term));
-        }
+        List<string> entityTerms =
+        [
+            .. TextNormalization.ExtractSearchTerms(request.Publisher).Select(term => TextNormalization.ToTsQueryTerm(term, SearchWeights.Publisher)),
+            .. TextNormalization.ExtractSearchTerms(request.Party).Select(term => TextNormalization.ToTsQueryTerm(term, SearchWeights.Party)),
+        ];
 
         string? contentTsQuery = contentTerms.Count > 0 ? string.Join(" & ", contentTerms) : null;
         string? entityTsQuery = entityTerms.Count > 0 ? string.Join(" & ", entityTerms) : null;
@@ -192,6 +189,12 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         if (filterRule is not null)
         {
             query = ApplyRuleFilter(query, filterRule);
+        }
+
+        if (request.ExcludeIds.Length > 0)
+        {
+            long[] excludeIds = request.ExcludeIds;
+            query = query.Where(c => !excludeIds.Contains(c.Id));
         }
 
         string? rankTsQuery = tsQuery is not null && request.SortBy == ContractSortOrder.Relevance ? tsQuery : null;
@@ -426,6 +429,7 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
                 LocalSizeBytes = a.LocalSizeBytes,
                 ContentType = a.ContentType,
                 DownloadedAtUtc = a.DownloadedAt,
+                RemovedUpstreamAt = a.RemovedUpstreamAt,
                 LastError = a.LastError,
             })
             .ToList();
@@ -693,8 +697,9 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         await using ContractRegistryDbContext db = await dbFactory.CreateDbContextAsync(cancellationToken);
         DateTimeOffset now = DateTimeOffset.UtcNow;
 
+        // Files removed upstream aren't downloaded anymore, so their failures are never retried.
         long[] contractIds = await db.Attachments.AsNoTracking()
-            .Where(a => a.LocalStatus == (int)LocalAttachmentStatus.Failed && (a.NextAttemptAt == null || a.NextAttemptAt <= now))
+            .Where(a => a.LocalStatus == (int)LocalAttachmentStatus.Failed && a.RemovedUpstreamAt == null && (a.NextAttemptAt == null || a.NextAttemptAt <= now))
             .Select(a => a.ContractId)
             .Distinct()
             .ToArrayAsync(cancellationToken);
@@ -760,10 +765,11 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             ToSummary(row),
             [.. row.Parties.OrderBy(p => p.PartyIndex).Select(ToParty)],
             [.. row.Attachments.OrderBy(a => a.AttachmentIndex).Select(a => new ContractSyncAttachment(
-                new ContractAttachmentSource(a.ContractId, a.AttachmentIndex, a.FileName, a.UpstreamUrl, a.HashValue),
+                new ContractAttachmentSource(a.ContractId, a.AttachmentIndex, a.FileName, a.UpstreamUrl, a.HashAlgorithm, a.HashValue),
                 (LocalAttachmentStatus)a.LocalStatus,
                 a.NextAttemptAt,
-                a.LocalSizeBytes))],
+                a.LocalSizeBytes,
+                a.RemovedUpstreamAt is not null))],
             new ContractEmbeddingDetails(
                 ToPublisher(row),
                 row.ApprovedBy,
@@ -779,6 +785,29 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
     {
         await using ContractRegistryDbContext db = await dbFactory.CreateDbContextAsync(cancellationToken);
         await db.Embeddings.Where(e => contractIds.Contains(e.ContractId)).ExecuteDeleteAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Flags attachment content whose embeddings are out of line with whether its contract matches an embedding rule:
+    /// extracted text that isn't embedded for <paramref name="matchingIds"/>, and existing chunks for <paramref name="nonMatchingIds"/>.
+    /// </summary>
+    public async Task QueueAttachmentContentEmbeddingAsync(long[] matchingIds, long[] nonMatchingIds, CancellationToken cancellationToken)
+    {
+        await using ContractRegistryDbContext db = await dbFactory.CreateDbContextAsync(cancellationToken);
+
+        if (matchingIds.Length > 0)
+        {
+            await db.Attachments
+                .Where(a => matchingIds.Contains(a.ContractId) && !a.ContentEmbeddingPending && a.ContentEmbeddingChunks == 0 && a.ExtractedText != null)
+                .ExecuteUpdateAsync(s => s.SetProperty(a => a.ContentEmbeddingPending, true), cancellationToken);
+        }
+
+        if (nonMatchingIds.Length > 0)
+        {
+            await db.Attachments
+                .Where(a => nonMatchingIds.Contains(a.ContractId) && !a.ContentEmbeddingPending && a.ContentEmbeddingChunks > 0)
+                .ExecuteUpdateAsync(s => s.SetProperty(a => a.ContentEmbeddingPending, true), cancellationToken);
+        }
     }
 
     public async Task MarkEmbeddedAsync(IReadOnlyList<(long ContractId, string ContentHash)> items, CancellationToken cancellationToken)
@@ -942,12 +971,13 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         return true;
     }
 
-    public async Task<IReadOnlyList<LocalAttachmentRecord>> GetDownloadedAttachmentsAsync(CancellationToken cancellationToken)
+    /// <summary>Archived attachments that could be downloaded again: copies of files removed upstream or of contracts deleted upstream are the only ones left.</summary>
+    public async Task<IReadOnlyList<LocalAttachmentRecord>> GetRedownloadableArchivedAttachmentsAsync(CancellationToken cancellationToken)
     {
         await using ContractRegistryDbContext db = await dbFactory.CreateDbContextAsync(cancellationToken);
 
         List<CrAttachmentEntry> rows = await db.Attachments.AsNoTracking()
-            .Where(a => a.LocalStatus == (int)LocalAttachmentStatus.Downloaded && a.StoragePath != null)
+            .Where(a => a.LocalStatus == (int)LocalAttachmentStatus.Downloaded && a.StoragePath != null && a.RemovedUpstreamAt == null && a.Contract.DeletedUpstreamAt == null)
             .ToListAsync(cancellationToken);
 
         return rows.Select(a => new LocalAttachmentRecord(
@@ -956,48 +986,93 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             a.LocalSizeBytes, a.ContentType, a.DownloadedAt, LastError: null)).ToList();
     }
 
-    public async Task<IReadOnlyList<string>> ClearLocalAttachmentStatesAsync(IReadOnlyList<(long ContractId, int AttachmentIndex)> items, CancellationToken cancellationToken)
+    /// <summary>
+    /// Removes the local copies of the given archived attachments, returning the storage paths that are no longer referenced.
+    /// Each one is skipped if it was since removed upstream, its contract was deleted upstream, or it was re-downloaded.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> ClearLocalAttachmentStatesAsync(IReadOnlyList<LocalAttachmentRecord> items, CancellationToken cancellationToken)
     {
-        if (items.Count == 0)
-        {
-            return [];
-        }
-
         await using ContractRegistryDbContext db = await dbFactory.CreateDbContextAsync(cancellationToken);
-
-        long[] contractIds = items.Select(i => i.ContractId).Distinct().ToArray();
-        var targetSet = new HashSet<(long, int)>(items);
-
-        List<CrAttachmentEntry> rows = await db.Attachments
-            .Where(a => contractIds.Contains(a.ContractId))
-            .ToListAsync(cancellationToken);
-
         var clearedPaths = new List<string>();
 
-        foreach (CrAttachmentEntry row in rows)
+        // Imports mark contracts deleted upstream in the same transaction; waiting for it means the checks below see its outcome.
+        await _importLock.WaitAsync(cancellationToken);
+
+        try
         {
-            if (!targetSet.Contains((row.ContractId, row.AttachmentIndex)))
+            foreach (LocalAttachmentRecord item in items)
             {
-                continue;
-            }
+                // A single conditional UPDATE, so a concurrent change to the row (e.g. a re-download) can't be overwritten.
+                int cleared = await db.Attachments
+                    .Where(a => a.ContractId == item.ContractId && a.AttachmentIndex == item.AttachmentIndex && a.StoragePath == item.StoragePath &&
+                        a.RemovedUpstreamAt == null && a.Contract.DeletedUpstreamAt == null)
+                    .ExecuteUpdateAsync(s => s
+                        .SetProperty(a => a.LocalStatus, 0)
+                        .SetProperty(a => a.AttemptCount, 0)
+                        .SetProperty(a => a.NextAttemptAt, (DateTimeOffset?)null)
+                        .SetProperty(a => a.StoragePath, (string?)null)
+                        .SetProperty(a => a.LocalSizeBytes, (long?)null)
+                        .SetProperty(a => a.ContentType, (string?)null)
+                        .SetProperty(a => a.DownloadedAt, (DateTimeOffset?)null)
+                        .SetProperty(a => a.LastError, (string?)null)
+                        // Without the file, its text shouldn't keep matching searches either; the embedding worker removes any content chunks.
+                        .SetProperty(a => a.ExtractedText, (string?)null)
+                        .SetProperty(a => a.ExtractedSearchText, string.Empty)
+                        .SetProperty(a => a.ExtractedBy, (string?)null)
+                        .SetProperty(a => a.ExtractedAt, (DateTimeOffset?)null)
+                        .SetProperty(a => a.ContentEmbeddingPending, a => a.ContentEmbeddingChunks > 0), cancellationToken);
 
-            if (!string.IsNullOrEmpty(row.StoragePath))
-            {
-                clearedPaths.Add(row.StoragePath);
+                if (cleared > 0 && item.StoragePath is not null)
+                {
+                    clearedPaths.Add(item.StoragePath);
+                }
             }
-
-            row.LocalStatus = 0;
-            row.AttemptCount = 0;
-            row.NextAttemptAt = null;
-            row.StoragePath = null;
-            row.LocalSizeBytes = null;
-            row.ContentType = null;
-            row.DownloadedAt = null;
-            row.LastError = null;
+        }
+        finally
+        {
+            _importLock.Release();
         }
 
-        await db.SaveChangesAsync(cancellationToken);
         return clearedPaths;
+    }
+
+    /// <summary>
+    /// Contracts deleted upstream never appear in a dump again, so a re-import doesn't fill search fields added later.
+    /// Fills any that are still empty from the stored metadata, the same way the parser does.
+    /// </summary>
+    public async Task<int> BackfillDeletedContractSearchFieldsAsync(CancellationToken cancellationToken)
+    {
+        const int BatchSize = 1000;
+
+        int updated = 0;
+        long lastId = 0;
+
+        while (true)
+        {
+            await using ContractRegistryDbContext db = await dbFactory.CreateDbContextAsync(cancellationToken);
+
+            List<CrContractEntry> batch = await db.Contracts
+                .Include(c => c.Parties)
+                .Where(c => c.Id > lastId && c.DeletedUpstreamAt != null && c.PublisherSearchText == "" && c.PartySearchText == "" && c.SubjectSearchText == "")
+                .OrderBy(c => c.Id)
+                .Take(BatchSize)
+                .ToListAsync(cancellationToken);
+
+            if (batch.Count == 0)
+            {
+                return updated;
+            }
+
+            foreach (CrContractEntry contract in batch)
+            {
+                contract.PublisherSearchText = TextNormalization.ToSearchText(contract.Publisher);
+                contract.PartySearchText = ContractMetadataParser.BuildPartySearchText([.. contract.Parties.OrderBy(p => p.PartyIndex).Select(ToParty)]);
+                contract.SubjectSearchText = TextNormalization.ToSearchText(contract.Subject);
+            }
+
+            updated += await db.SaveChangesAsync(cancellationToken);
+            lastId = batch[^1].Id;
+        }
     }
 
     public async Task SaveCatalogAsync(DateTime fetchedUtc, IReadOnlyList<RegistryMonthManifest> months, CancellationToken cancellationToken)
@@ -1064,17 +1139,34 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
     // New and changed contracts matching the retention rules are queued for the embedding/attachment workers.
     public async Task<MonthSyncResult> UpsertMonthWithSoftDeleteAsync(int month, string checksum, IAsyncEnumerable<ParsedContractRecord> records, IReadOnlyList<RetentionRule> rules, CancellationToken cancellationToken)
     {
+        await _importLock.WaitAsync(cancellationToken);
+
+        try
+        {
+            return await ImportMonthAsync(month, checksum, records, rules, cancellationToken);
+        }
+        finally
+        {
+            _importLock.Release();
+        }
+    }
+
+    private async Task<MonthSyncResult> ImportMonthAsync(int month, string checksum, IAsyncEnumerable<ParsedContractRecord> records, IReadOnlyList<RetentionRule> rules, CancellationToken cancellationToken)
+    {
         const int BatchSize = 1000;
 
         rules = [.. rules.Where(r => r.Enabled && r.HasAnyCriteria)];
 
         await using ContractRegistryDbContext db = await dbFactory.CreateDbContextAsync(cancellationToken);
+
+        // Large months (and the batch updates maintaining the GIN index) can easily exceed the default 30s per command.
+        db.Database.SetCommandTimeout(TimeSpan.FromMinutes(15));
+
         await using IDbContextTransaction transaction = await db.Database.BeginTransactionAsync(cancellationToken);
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
         var seenVersionIds = new HashSet<string>(StringComparer.Ordinal);
         var batch = new List<ParsedContractRecord>(BatchSize);
-        var detachedStoragePaths = new HashSet<string>(StringComparer.Ordinal);
         int totalInDump = 0;
         int inserted = 0;
         int updated = 0;
@@ -1092,7 +1184,7 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
 
             if (batch.Count == BatchSize)
             {
-                (int batchInserted, int batchUpdated) = await ImportBatchAsync(db, batch, rules, now, detachedStoragePaths, cancellationToken);
+                (int batchInserted, int batchUpdated) = await ImportBatchAsync(db, batch, rules, now, cancellationToken);
                 inserted += batchInserted;
                 updated += batchUpdated;
                 batch.Clear();
@@ -1101,7 +1193,7 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
 
         if (batch.Count > 0)
         {
-            (int batchInserted, int batchUpdated) = await ImportBatchAsync(db, batch, rules, now, detachedStoragePaths, cancellationToken);
+            (int batchInserted, int batchUpdated) = await ImportBatchAsync(db, batch, rules, now, cancellationToken);
             inserted += batchInserted;
             updated += batchUpdated;
         }
@@ -1122,10 +1214,10 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         }
 
         await transaction.CommitAsync(cancellationToken);
-        return new MonthSyncResult(month, totalInDump, inserted, updated, softDeleted, [.. detachedStoragePaths]);
+        return new MonthSyncResult(month, totalInDump, inserted, updated, softDeleted);
     }
 
-    private static async Task<(int Inserted, int Updated)> ImportBatchAsync(ContractRegistryDbContext db, List<ParsedContractRecord> batch, IReadOnlyList<RetentionRule> rules, DateTimeOffset now, HashSet<string> detachedStoragePaths, CancellationToken cancellationToken)
+    private static async Task<(int Inserted, int Updated)> ImportBatchAsync(ContractRegistryDbContext db, List<ParsedContractRecord> batch, IReadOnlyList<RetentionRule> rules, DateTimeOffset now, CancellationToken cancellationToken)
     {
         string[] versionIds = [.. batch.Select(r => r.VersionId)];
 
@@ -1203,13 +1295,16 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             contract.ProcurementNumber = record.ProcurementNumber;
             contract.LinkedContractId = record.LinkedContractId;
             contract.AttachmentCount = record.Attachments.Count;
+            contract.PublisherSearchText = record.PublisherSearchText;
+            contract.PartySearchText = record.PartySearchText;
+            contract.SubjectSearchText = record.SubjectSearchText;
             contract.SearchText = record.SearchText;
             contract.ContentHash = record.ContentHash;
             contract.LastSeenAt = now;
             contract.DeletedUpstreamAt = null;
 
             SyncParties(db, contract, record.Parties);
-            SyncAttachments(db, contract, record.Attachments, detachedStoragePaths);
+            SyncAttachments(contract, record.Attachments, now);
         }
 
         await db.SaveChangesAsync(cancellationToken);
@@ -1264,56 +1359,43 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         db.Parties.RemoveRange(existing.Values);
     }
 
-    private static void SyncAttachments(ContractRegistryDbContext db, CrContractEntry contract, IReadOnlyList<ParsedAttachment> attachments, HashSet<string> detachedStoragePaths)
+    /// <summary>
+    /// Matches attachments to the stored rows by file (its hash, or its URL if it has none) rather than by position, so reordering upstream
+    /// doesn't affect local copies. Files removed or replaced upstream keep their row and any local copy, and are only marked as removed.
+    /// </summary>
+    internal static void SyncAttachments(CrContractEntry contract, IReadOnlyList<ParsedAttachment> attachments, DateTimeOffset now)
     {
-        Dictionary<int, CrAttachmentEntry> existing = contract.Attachments.ToDictionary(a => a.AttachmentIndex);
+        Dictionary<string, Queue<CrAttachmentEntry>> existing = contract.Attachments
+            .OrderBy(a => a.AttachmentIndex)
+            .GroupBy(a => GetAttachmentKey(a.HashValue, a.UpstreamUrl), StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => new Queue<CrAttachmentEntry>(g), StringComparer.Ordinal);
+
+        int nextIndex = contract.Attachments.Count > 0 ? contract.Attachments.Max(a => a.AttachmentIndex) + 1 : 0;
 
         foreach (ParsedAttachment attachment in attachments)
         {
-            if (!existing.Remove(attachment.Index, out CrAttachmentEntry? entry))
+            if (!existing.TryGetValue(GetAttachmentKey(attachment.HashValue, attachment.UpstreamUrl), out Queue<CrAttachmentEntry>? matches) ||
+                !matches.TryDequeue(out CrAttachmentEntry? entry))
             {
-                entry = new CrAttachmentEntry { AttachmentIndex = attachment.Index };
+                entry = new CrAttachmentEntry { AttachmentIndex = nextIndex++ };
                 contract.Attachments.Add(entry);
-            }
-            else if (!string.Equals(entry.HashValue, attachment.HashValue, StringComparison.Ordinal) || !string.Equals(entry.UpstreamUrl, attachment.UpstreamUrl, StringComparison.Ordinal))
-            {
-                // The file was replaced upstream, so any local copy and derived data are stale.
-                if (entry.StoragePath is not null)
-                {
-                    detachedStoragePaths.Add(entry.StoragePath);
-                }
-
-                entry.LocalStatus = 0;
-                entry.AttemptCount = 0;
-                entry.NextAttemptAt = null;
-                entry.StoragePath = null;
-                entry.LocalSizeBytes = null;
-                entry.ContentType = null;
-                entry.DownloadedAt = null;
-                entry.LastError = null;
-                entry.ExtractedText = null;
-                entry.ExtractedSearchText = string.Empty;
-                entry.ExtractedBy = null;
-                entry.ExtractedAt = null;
-                entry.ContentEmbeddingPending = entry.ContentEmbeddingChunks > 0;
             }
 
             entry.FileName = attachment.FileName;
             entry.HashAlgorithm = attachment.HashAlgorithm;
             entry.HashValue = attachment.HashValue;
             entry.UpstreamUrl = attachment.UpstreamUrl;
+            entry.RemovedUpstreamAt = null;
         }
 
-        foreach (CrAttachmentEntry removed in existing.Values)
+        foreach (CrAttachmentEntry removed in existing.Values.SelectMany(q => q))
         {
-            if (removed.StoragePath is not null)
-            {
-                detachedStoragePaths.Add(removed.StoragePath);
-            }
-
-            db.Attachments.Remove(removed);
+            removed.RemovedUpstreamAt ??= now;
         }
     }
+
+    private static string GetAttachmentKey(string? hashValue, string? upstreamUrl) =>
+        string.IsNullOrEmpty(hashValue) ? $"url:{upstreamUrl}" : $"hash:{hashValue}";
 
     private static IQueryable<CrContractEntry> ApplyRuleValueFilters(IQueryable<CrContractEntry> query, RetentionRule rule)
     {
@@ -1336,13 +1418,12 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
     {
         string[] pubIcos = rule.PublisherIcos.Select(TextNormalization.NormalizeIco).Where(s => s.Length > 0).ToArray();
         string[] partyIcos = rule.PartyIcos.Select(TextNormalization.NormalizeIco).Where(s => s.Length > 0).ToArray();
-        string[] kwQueries = rule.PublisherNameContains
-            .Concat(rule.PartyNameContains)
-            .Concat(rule.SubjectContains)
-            .Select(kw => TextNormalization.ExtractSearchTerms(kw, 8))
-            .Where(terms => terms.Length > 0)
-            .Select(terms => string.Join(" & ", terms.Select(TextNormalization.ToTsQueryTerm)))
-            .ToArray();
+        string[] kwQueries =
+        [
+            .. ToWeightedTsQueries(rule.PublisherNameContains, SearchWeights.Publisher),
+            .. ToWeightedTsQueries(rule.PartyNameContains, SearchWeights.Party),
+            .. ToWeightedTsQueries(rule.SubjectContains, SearchWeights.Subject),
+        ];
 
         string? keywordTsQuery = kwQueries.Length > 0
             ? string.Join(" | ", kwQueries.Select(q => $"({q})"))
@@ -1350,6 +1431,12 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
 
         return (pubIcos, partyIcos, keywordTsQuery);
     }
+
+    // Mirrors RetentionRuleMatcher: every term of a keyword has to match a word of the keyword's field.
+    private static IEnumerable<string> ToWeightedTsQueries(string[] keywords, char weight) => keywords
+        .Select(keyword => TextNormalization.ExtractSearchTerms(keyword))
+        .Where(terms => terms.Length > 0)
+        .Select(terms => string.Join(" & ", terms.Select(term => TextNormalization.ToTsQueryTerm(term, weight))));
 
     /// <summary>
     /// Splits the rule's OR-ed criteria into separate queries. PostgreSQL can't combine a correlated EXISTS on cr_parties

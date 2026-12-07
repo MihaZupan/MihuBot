@@ -121,6 +121,10 @@ partial class _20261207005113_AddLinkedContractsAndExtraFields
                     .HasColumnType("timestamp with time zone")
                     .HasColumnName("next_attempt_at");
 
+                b.Property<DateTimeOffset?>("RemovedUpstreamAt")
+                    .HasColumnType("timestamp with time zone")
+                    .HasColumnName("removed_upstream_at");
+
                 b.Property<string>("StoragePath")
                     .HasColumnType("text")
                     .HasColumnName("storage_path");
@@ -250,6 +254,11 @@ partial class _20261207005113_AddLinkedContractsAndExtraFields
                     .HasColumnType("text")
                     .HasColumnName("note");
 
+                b.Property<string>("PartySearchText")
+                    .IsRequired()
+                    .HasColumnType("text")
+                    .HasColumnName("party_search_text");
+
                 b.Property<string>("PriceNotStatedReason")
                     .HasColumnType("text")
                     .HasColumnName("price_not_stated_reason");
@@ -290,6 +299,11 @@ partial class _20261207005113_AddLinkedContractsAndExtraFields
                     .HasColumnType("text")
                     .HasColumnName("publisher_is_recipient");
 
+                b.Property<string>("PublisherSearchText")
+                    .IsRequired()
+                    .HasColumnType("text")
+                    .HasColumnName("publisher_search_text");
+
                 b.Property<string>("Reference")
                     .HasColumnType("text")
                     .HasColumnName("reference");
@@ -303,8 +317,7 @@ partial class _20261207005113_AddLinkedContractsAndExtraFields
                     .ValueGeneratedOnAddOrUpdate()
                     .HasColumnType("tsvector")
                     .HasColumnName("search_vector")
-                    .HasAnnotation("Npgsql:TsVectorConfig", "simple")
-                    .HasAnnotation("Npgsql:TsVectorProperties", new[] { "SearchText" });
+                    .HasComputedColumnSql("setweight(to_tsvector('simple', publisher_search_text), 'A') || setweight(to_tsvector('simple', party_search_text), 'B') || setweight(to_tsvector('simple', subject_search_text), 'C') || to_tsvector('simple', search_text)", true);
 
                 b.Property<string>("SignedAt")
                     .HasColumnType("text")
@@ -313,6 +326,11 @@ partial class _20261207005113_AddLinkedContractsAndExtraFields
                 b.Property<string>("Subject")
                     .HasColumnType("text")
                     .HasColumnName("subject");
+
+                b.Property<string>("SubjectSearchText")
+                    .IsRequired()
+                    .HasColumnType("text")
+                    .HasColumnName("subject_search_text");
 
                 b.Property<decimal?>("ValueWithVatCzk")
                     .HasColumnType("numeric(18,2)")

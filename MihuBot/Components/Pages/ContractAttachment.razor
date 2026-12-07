@@ -27,12 +27,10 @@ else
     [CascadingParameter]
     private HttpContext HttpContext { get; set; }
 
-    private ContractAttachmentInfo _attachment;
+    private LocalAttachmentRecord _attachment;
 
     protected override async Task OnInitializedAsync()
     {
-        ContractDetail detail = await Registry.GetContractAsync(ContractRowId, HttpContext.RequestAborted);
-
-        _attachment = detail?.Attachments.FirstOrDefault(a => a.Index == AttachmentIndex && a.LocalStatus == LocalAttachmentStatus.Downloaded && !string.IsNullOrEmpty(a.LocalUrl));
+        _attachment = await Registry.GetArchivedAttachmentAsync(ContractRowId, AttachmentIndex, HttpContext?.RequestAborted ?? CancellationToken.None);
     }
 }

@@ -244,11 +244,12 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
         }
     }
 
-    public async Task<DownloadedAttachmentResult> DownloadAttachmentAsync(string upstreamUrl, string tempFilePath, long maxBytes, CancellationToken cancellationToken)
+    /// <summary>Downloads an attachment, verifying it against the hash declared in the metadata when it uses a known algorithm.</summary>
+    public async Task<DownloadedAttachmentResult> DownloadAttachmentAsync(string upstreamUrl, string? hashAlgorithm, string? expectedHash, string tempFilePath, long maxBytes, CancellationToken cancellationToken)
     {
         if (!IsAllowedAttachmentUrl(upstreamUrl))
         {
-            return new DownloadedAttachmentResult(LocalAttachmentStatus.FailedPermanently, null, 0, null, $"Disallowed attachment URL: {upstreamUrl}");
+            return new DownloadedAttachmentResult(LocalAttachmentStatus.FailedPermanently, 0, null, $"Disallowed attachment URL: {upstreamUrl}");
         }
 
         await WaitForRequestSlotAsync(AttachmentRequestIntervalMs, cancellationToken);
@@ -257,7 +258,7 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
 
         if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
         {
-            return new DownloadedAttachmentResult(LocalAttachmentStatus.MissingUpstream, null, 0, null, $"HTTP {(int)response.StatusCode}");
+            return new DownloadedAttachmentResult(LocalAttachmentStatus.MissingUpstream, 0, null, $"HTTP {(int)response.StatusCode}");
         }
 
         if (!response.IsSuccessStatusCode)
@@ -265,17 +266,17 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
             // Other client errors won't resolve by retrying; server errors, timeouts and throttling are retried with backoff.
             bool permanent = (int)response.StatusCode is >= 400 and < 500 && response.StatusCode is not (HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests);
             LocalAttachmentStatus status = permanent ? LocalAttachmentStatus.FailedPermanently : LocalAttachmentStatus.Failed;
-            return new DownloadedAttachmentResult(status, null, 0, null, $"HTTP {(int)response.StatusCode}");
+            return new DownloadedAttachmentResult(status, 0, null, $"HTTP {(int)response.StatusCode}");
         }
 
         if (response.Content.Headers.ContentLength is long contentLength && contentLength > maxBytes)
         {
-            return new DownloadedAttachmentResult(LocalAttachmentStatus.SkippedTooLarge, null, contentLength, null, $"Size {contentLength:N0} bytes exceeds cap of {maxBytes:N0} bytes.");
+            return new DownloadedAttachmentResult(LocalAttachmentStatus.SkippedTooLarge, contentLength, null, $"Size {contentLength:N0} bytes exceeds cap of {maxBytes:N0} bytes.");
         }
 
         string? contentType = response.Content.Headers.ContentType?.MediaType;
 
-        using IncrementalHash sha512 = IncrementalHash.CreateHash(HashAlgorithmName.SHA512);
+        using IncrementalHash? hasher = TryGetHashAlgorithm(hashAlgorithm) is { } algorithm && !string.IsNullOrEmpty(expectedHash) ? IncrementalHash.CreateHash(algorithm) : null;
         await using Stream network = await response.Content.ReadAsStreamAsync(cancellationToken);
         await using FileStream output = new(tempFilePath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true);
 
@@ -289,17 +290,31 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
 
             if (totalRead > maxBytes)
             {
-                return new DownloadedAttachmentResult(LocalAttachmentStatus.SkippedTooLarge, null, totalRead, contentType, $"Stream exceeded cap of {maxBytes:N0} bytes.");
+                return new DownloadedAttachmentResult(LocalAttachmentStatus.SkippedTooLarge, totalRead, contentType, $"Stream exceeded cap of {maxBytes:N0} bytes.");
             }
 
-            sha512.AppendData(buffer, 0, read);
+            hasher?.AppendData(buffer, 0, read);
             await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
             await ThrottleBytesAsync(read, AttachmentBytesPerSecond, cancellationToken);
         }
 
-        string hashHex = Convert.ToHexStringLower(sha512.GetHashAndReset());
-        return new DownloadedAttachmentResult(LocalAttachmentStatus.Downloaded, hashHex, totalRead, contentType, null);
+        if (hasher is not null && !string.Equals(Convert.ToHexStringLower(hasher.GetHashAndReset()), expectedHash!.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            // E.g. an error page or a truncated response. Retried with backoff like other transient failures.
+            return new DownloadedAttachmentResult(LocalAttachmentStatus.Failed, totalRead, contentType, $"Downloaded file doesn't match the {hashAlgorithm} hash in the metadata.");
+        }
+
+        return new DownloadedAttachmentResult(LocalAttachmentStatus.Downloaded, totalRead, contentType, null);
     }
+
+    private static HashAlgorithmName? TryGetHashAlgorithm(string? name) => name?.Trim().ToUpperInvariant() switch
+    {
+        "SHA256" or "SHA-256" => HashAlgorithmName.SHA256,
+        "SHA384" or "SHA-384" => HashAlgorithmName.SHA384,
+        "SHA512" or "SHA-512" => HashAlgorithmName.SHA512,
+        "SHA1" or "SHA-1" => HashAlgorithmName.SHA1,
+        _ => null,
+    };
 
     private async Task WaitForRequestSlotAsync(int minIntervalMs, CancellationToken cancellationToken)
     {
@@ -360,11 +375,11 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
     [GeneratedRegex(@"^https://data\.smlouvy\.gov\.cz/dump_(\d{4})_(\d{2})\.xml$", RegexOptions.CultureInvariant)]
     private static partial Regex MonthlyDumpUrlRegex();
 
-    [GeneratedRegex(@"^https://smlouvy\.gov\.cz/smlouva/soubor/[^/\s]+/[^/\s]+", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^https://smlouvy\.gov\.cz/smlouva/soubor/(?!\.\.?/)[^/\s?#]+/(?!\.\.?$)[^/\s?#]+$", RegexOptions.CultureInvariant)]
     private static partial Regex AttachmentUrlRegex();
 
     [GeneratedRegex(@"^[a-f0-9]+$", RegexOptions.CultureInvariant)]
     private static partial Regex HexRegex();
 }
 
-public sealed record DownloadedAttachmentResult(LocalAttachmentStatus Status, string? Sha512Hex, long SizeBytes, string? ContentType, string? Error);
+public sealed record DownloadedAttachmentResult(LocalAttachmentStatus Status, long SizeBytes, string? ContentType, string? Error);

@@ -137,14 +137,18 @@ public sealed record ContractAttachmentInfo
     public long? LocalSizeBytes { get; init; }
     public string? ContentType { get; init; }
     public DateTimeOffset? DownloadedAtUtc { get; init; }
+    public DateTimeOffset? RemovedUpstreamAt { get; init; }
+
+    // Raw exception text is only shown to admins, so it's kept out of the public JSON export.
+    [JsonIgnore]
     public string? LastError { get; init; }
 }
 
 /// <summary>
-/// Identifies an upstream attachment. <see cref="UpstreamUrl"/> and <see cref="HashValue"/> are re-checked before
-/// persisting a completed download so a concurrent metadata import that replaced the file isn't overwritten.
+/// Identifies an upstream attachment. Downloads are verified against <see cref="HashValue"/>, and <see cref="UpstreamUrl"/> and
+/// <see cref="HashValue"/> are re-checked before persisting a completed download so it's never recorded for a different file.
 /// </summary>
-public sealed record ContractAttachmentSource(long ContractId, int AttachmentIndex, string FileName, string? UpstreamUrl, string? HashValue);
+public sealed record ContractAttachmentSource(long ContractId, int AttachmentIndex, string FileName, string? UpstreamUrl, string? HashAlgorithm, string? HashValue);
 
 /// <summary>A queued contract loaded with everything needed to re-evaluate it against the retention rules.</summary>
 public sealed record ContractSyncItem(ContractSummary Summary, IReadOnlyList<ContractParty> Parties, IReadOnlyList<ContractSyncAttachment> Attachments, ContractEmbeddingDetails Details, string ContentHash, string? EmbeddedContentHash);
@@ -152,7 +156,7 @@ public sealed record ContractSyncItem(ContractSummary Summary, IReadOnlyList<Con
 /// <summary>Contract metadata that's only needed to build the embedding text.</summary>
 public sealed record ContractEmbeddingDetails(ContractParty? Publisher, string? ApprovedBy, string? Note, string? PriceNotStatedReason, string? ProcurementNumber, string? LinkedContractSubject);
 
-public sealed record ContractSyncAttachment(ContractAttachmentSource Source, LocalAttachmentStatus Status, DateTimeOffset? NextAttemptAt, long? LocalSizeBytes);
+public sealed record ContractSyncAttachment(ContractAttachmentSource Source, LocalAttachmentStatus Status, DateTimeOffset? NextAttemptAt, long? LocalSizeBytes, bool RemovedUpstream);
 
 public sealed record ContractDetail
 {
@@ -204,6 +208,10 @@ public sealed class ContractSearchRequest
     /// <summary>Overrides the offset derived from <see cref="Page"/> (used to continue keyword results past the hybrid fusion window).</summary>
     [JsonIgnore]
     public int? Offset { get; set; }
+
+    /// <summary>Contracts to leave out of the results (used to skip the vector hits already shown in the hybrid fusion window).</summary>
+    [JsonIgnore]
+    public long[] ExcludeIds { get; set; } = [];
 
     public int GetOffset(int pageSize) => Offset is int offset ? Math.Max(0, offset) : (Math.Max(1, Page) - 1) * pageSize;
 
@@ -276,9 +284,9 @@ public sealed record ContractRegistryStatus
 
 public sealed record RegistryMonthManifest(int Month, string Url, long ExpectedBytes, string HashAlgorithm, string ExpectedHash, string Generated);
 
-public sealed record MonthSyncResult(int Month, int TotalInDump, int Inserted, int Updated, int SoftDeleted, IReadOnlyList<string> DetachedStoragePaths);
+public sealed record MonthSyncResult(int Month, int TotalInDump, int Inserted, int Updated, int SoftDeleted);
 
-public sealed record ParsedAttachment(int Index, string FileName, string? HashAlgorithm, string? HashValue, string? UpstreamUrl);
+public sealed record ParsedAttachment(string FileName, string? HashAlgorithm, string? HashValue, string? UpstreamUrl);
 
 public sealed record ParsedContractRecord
 {
@@ -311,6 +319,9 @@ public sealed record ParsedContractRecord
 
     public IReadOnlyList<ContractParty> Parties { get; init; } = [];
     public IReadOnlyList<ParsedAttachment> Attachments { get; init; } = [];
+    public required string PublisherSearchText { get; init; }
+    public required string PartySearchText { get; init; }
+    public required string SubjectSearchText { get; init; }
     public required string SearchText { get; init; }
     public required string ContentHash { get; init; }
 }

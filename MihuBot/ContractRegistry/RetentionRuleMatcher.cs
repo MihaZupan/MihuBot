@@ -59,34 +59,10 @@ public static class RetentionRuleMatcher
             }
         }
 
-        if (rule.PublisherNameContains.Length > 0 && !string.IsNullOrWhiteSpace(summary.Publisher))
+        if (rule.PublisherNameContains.Any(keyword => TextNormalization.MatchesAllTerms(summary.Publisher, keyword)) ||
+            rule.SubjectContains.Any(keyword => TextNormalization.MatchesAllTerms(summary.Subject, keyword)))
         {
-            string foldedPublisher = TextNormalization.FoldDiacritics(summary.Publisher);
-
-            foreach (string keyword in rule.PublisherNameContains)
-            {
-                string foldedKeyword = TextNormalization.FoldDiacritics(keyword);
-
-                if (foldedKeyword.Length > 0 && foldedPublisher.Contains(foldedKeyword, StringComparison.Ordinal))
-                {
-                    return true;
-                }
-            }
-        }
-
-        if (rule.SubjectContains.Length > 0 && !string.IsNullOrWhiteSpace(summary.Subject))
-        {
-            string foldedSubject = TextNormalization.FoldDiacritics(summary.Subject);
-
-            foreach (string keyword in rule.SubjectContains)
-            {
-                string foldedKeyword = TextNormalization.FoldDiacritics(keyword);
-
-                if (foldedKeyword.Length > 0 && foldedSubject.Contains(foldedKeyword, StringComparison.Ordinal))
-                {
-                    return true;
-                }
-            }
+            return true;
         }
 
         if (parties is { Count: > 0 })
@@ -112,27 +88,12 @@ public static class RetentionRuleMatcher
                 }
             }
 
-            if (rule.PartyNameContains.Length > 0)
+            // Party names are matched as one text, like the party-weighted part of the search vector the database filters on.
+            string partyNames = string.Join(' ', parties.Select(p => p.Name));
+
+            if (rule.PartyNameContains.Any(keyword => TextNormalization.MatchesAllTerms(partyNames, keyword)))
             {
-                foreach (ContractParty party in parties)
-                {
-                    if (string.IsNullOrWhiteSpace(party.Name))
-                    {
-                        continue;
-                    }
-
-                    string foldedParty = TextNormalization.FoldDiacritics(party.Name);
-
-                    foreach (string keyword in rule.PartyNameContains)
-                    {
-                        string foldedKeyword = TextNormalization.FoldDiacritics(keyword);
-
-                        if (foldedKeyword.Length > 0 && foldedParty.Contains(foldedKeyword, StringComparison.Ordinal))
-                        {
-                            return true;
-                        }
-                    }
-                }
+                return true;
             }
         }
 

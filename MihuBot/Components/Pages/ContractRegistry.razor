@@ -283,7 +283,13 @@
                                         @foreach (ContractAttachmentInfo att in _selectedDetail.Attachments)
                                         {
                                             <tr @key="att.Index">
-                                                <td>@att.FileName</td>
+                                                <td>
+                                                    @att.FileName
+                                                    @if (att.RemovedUpstreamAt is not null)
+                                                    {
+                                                        <span class="badge bg-warning text-dark ms-1" title="No longer listed in the upstream metadata; any local copy is kept">Removed upstream @att.RemovedUpstreamAt.Value.ToString("yyyy-MM-dd")</span>
+                                                    }
+                                                </td>
                                                 <td>
                                                     @if (att.LocalStatus == LocalAttachmentStatus.Downloaded)
                                                     {
@@ -297,11 +303,11 @@
                                                     {
                                                         <span class="badge bg-danger">Missing upstream</span>
                                                     }
-                                                    else if (att.LocalStatus == LocalAttachmentStatus.Failed)
+                                                    else if (att.LocalStatus == LocalAttachmentStatus.Failed && att.RemovedUpstreamAt is null)
                                                     {
                                                         <span class="badge bg-danger" title="@(_canManage ? att.LastError : null)">Failed (will retry)</span>
                                                     }
-                                                    else if (att.LocalStatus == LocalAttachmentStatus.FailedPermanently)
+                                                    else if (att.LocalStatus is LocalAttachmentStatus.Failed or LocalAttachmentStatus.FailedPermanently)
                                                     {
                                                         <span class="badge bg-danger" title="@(_canManage ? att.LastError : null)">Failed</span>
                                                     }
@@ -851,7 +857,15 @@
                             <div class="d-flex flex-wrap gap-2">
                                 <button type="button" class="btn btn-sm btn-primary" disabled="@(_status?.IsMetadataSyncRunning == true)" @onclick="TriggerMetadataSyncAsync">Sync metadata now</button>
                                 <button type="button" class="btn btn-sm btn-outline-primary" disabled="@(_status?.IsAttachmentSyncRunning == true)" @onclick="TriggerAttachmentSyncAsync">Sync subset attachments</button>
-                                <button type="button" class="btn btn-sm btn-outline-warning" @onclick="PruneAttachmentsAsync">Prune unmatched files</button>
+                                @if (_confirmPrune)
+                                {
+                                    <button type="button" class="btn btn-sm btn-warning" title="Deletes the archived files of contracts no longer matching any download rule. Files removed or deleted upstream are kept." @onclick="PruneAttachmentsAsync">Confirm prune</button>
+                                    <button type="button" class="btn btn-sm btn-outline-secondary" @onclick="() => _confirmPrune = false">Cancel</button>
+                                }
+                                else
+                                {
+                                    <button type="button" class="btn btn-sm btn-outline-warning" @onclick="() => _confirmPrune = true">Prune unmatched files</button>
+                                }
                                 <button type="button" class="btn btn-sm btn-outline-secondary" @onclick="RefreshStatusAsync">Refresh status</button>
                             </div>
                         }
@@ -1039,6 +1053,9 @@
     private bool _isExplaining;
     private string _queryPlan;
     private int _searchVersion;
+    private int _detailVersion;
+    private CancellationTokenSource _searchCts;
+    private bool _confirmPrune;
     private bool _canManage;
     private int? _comparingIndex;
     private IReadOnlyList<AttachmentExtractionResult> _extractorComparison;
@@ -1071,14 +1088,18 @@
         Navigation.LocationChanged += OnLocationChanged;
         await ApplyUrlAsync();
 
-        // The status can be slow to compute; load it after the search and not at all while prerendering.
-        if (RendererInfo.IsInteractive)
+        // The status can be slow to compute and is only shown to admins; load it after the search and not at all while prerendering.
+        if (RendererInfo.IsInteractive && _canManage)
         {
             await RefreshStatusAsync();
         }
     }
 
-    public void Dispose() => Navigation.LocationChanged -= OnLocationChanged;
+    public void Dispose()
+    {
+        Navigation.LocationChanged -= OnLocationChanged;
+        _searchCts?.Cancel();
+    }
 
     private void OnLocationChanged(object sender, LocationChangedEventArgs e)
     {
@@ -1112,6 +1133,10 @@
 
         _request = _applied.Clone();
         _showAdvancedFilters |= HasAdvancedFilters(_applied);
+
+        // Invalidate any detail still loading on every navigation, so it can't replace what the new URL shows once it completes
+        // (including when going back to a contract that's still displayed while another one loads).
+        _detailVersion++;
 
         if (detailId is long contractId)
         {
@@ -1159,6 +1184,12 @@
     private async Task ExecuteSearchAsync()
     {
         int searchVersion = ++_searchVersion;
+
+        // Stop work on a search that was superseded (or whose page was closed) instead of letting it run to completion.
+        _searchCts?.Cancel();
+        _searchCts = new CancellationTokenSource();
+        CancellationToken cancellationToken = _searchCts.Token;
+
         _isLoading = true;
         _errorMessage = null;
         _noticeMessage = null;
@@ -1168,9 +1199,9 @@
 
         try
         {
-            Task<ContractEntitySummary> publisherSummaryTask = LoadEntitySummaryAsync(_publisherSummary, _applied.PublisherIco, asPublisher: true);
-            Task<ContractEntitySummary> partySummaryTask = LoadEntitySummaryAsync(_partySummary, _applied.PartyIco, asPublisher: false);
-            ContractSearchResponse response = await Registry.SearchAsync(_applied.Clone(), CancellationToken.None);
+            Task<ContractEntitySummary> publisherSummaryTask = LoadEntitySummaryAsync(_publisherSummary, _applied.PublisherIco, asPublisher: true, cancellationToken);
+            Task<ContractEntitySummary> partySummaryTask = LoadEntitySummaryAsync(_partySummary, _applied.PartyIco, asPublisher: false, cancellationToken);
+            ContractSearchResponse response = await Registry.SearchAsync(_applied.Clone(), cancellationToken);
             ContractEntitySummary publisherSummary = await publisherSummaryTask;
             ContractEntitySummary partySummary = await partySummaryTask;
 
@@ -1182,12 +1213,16 @@
                 _partySummary = partySummary;
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             if (searchVersion == _searchVersion)
             {
                 _errorMessage = ex.Message;
             }
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by a newer search, which updates the results itself.
         }
         finally
         {
@@ -1295,7 +1330,7 @@
     private static RenderFragment AresLink(string ico) =>
         @<a href="@($"https://ares.gov.cz/ekonomicke-subjekty?ico={Uri.EscapeDataString(ico)}")" class="ms-1" target="_blank" rel="noopener noreferrer" title="Open in the ARES business register"><span class="bi bi-box-arrow-up-right" aria-hidden="true"></span></a>;
 
-    private async Task<ContractEntitySummary> LoadEntitySummaryAsync(ContractEntitySummary current, string ico, bool asPublisher)
+    private async Task<ContractEntitySummary> LoadEntitySummaryAsync(ContractEntitySummary current, string ico, bool asPublisher, CancellationToken cancellationToken)
     {
         string normalized = TextNormalization.NormalizeIco(ico);
 
@@ -1309,7 +1344,7 @@
             return current;
         }
 
-        return await Registry.GetEntitySummaryAsync(normalized, asPublisher, CancellationToken.None);
+        return await Registry.GetEntitySummaryAsync(normalized, asPublisher, cancellationToken);
     }
 
     private string CounterpartSearchUrl(ContractEntitySummary summary, string counterpartIco) => summary.AsPublisher
@@ -1438,12 +1473,21 @@
 
     private async Task LoadDetailAsync(long contractId)
     {
+        int detailVersion = ++_detailVersion;
         _errorMessage = null;
         _extractorComparison = null;
 
         try
         {
-            _selectedDetail = await Registry.GetContractAsync(contractId, CancellationToken.None);
+            ContractDetail detail = await Registry.GetContractAsync(contractId, CancellationToken.None);
+
+            // A slower load for a contract navigated away from mustn't replace what's shown for the current URL.
+            if (detailVersion != _detailVersion)
+            {
+                return;
+            }
+
+            _selectedDetail = detail;
 
             if (_selectedDetail is null)
             {
@@ -1452,7 +1496,10 @@
         }
         catch (Exception ex)
         {
-            _errorMessage = ex.Message;
+            if (detailVersion == _detailVersion)
+            {
+                _errorMessage = ex.Message;
+            }
         }
     }
 
@@ -1496,6 +1543,7 @@
 
     private async Task PruneAttachmentsAsync()
     {
+        _confirmPrune = false;
         int removed = await Registry.PruneUnmatchedAttachmentsAsync(CancellationToken.None);
         _noticeMessage = $"Pruned {removed} attachments that no longer match active rules.";
         await RefreshStatusAsync();

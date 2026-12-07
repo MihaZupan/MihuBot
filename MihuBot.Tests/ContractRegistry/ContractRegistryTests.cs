@@ -139,7 +139,10 @@ public sealed class ContractRegistryTests : IDisposable
         Assert.Equal("Dodavatel s.r.o.", parsed.Parties[0].Name);
         Assert.Single(parsed.Attachments);
         Assert.Equal("smlouva_vozidla.pdf", parsed.Attachments[0].FileName);
-        Assert.Contains("nakup sluzebnich vozidel", parsed.SearchText, StringComparison.Ordinal);
+        Assert.Equal("policie ceske republiky", parsed.PublisherSearchText);
+        Assert.Equal("dodavatel s r o", parsed.PartySearchText);
+        Assert.Contains("nakup sluzebnich vozidel", parsed.SubjectSearchText, StringComparison.Ordinal);
+        Assert.DoesNotContain("vozidel", parsed.SearchText, StringComparison.Ordinal);
         Assert.Contains("obchodnimu tajemstvi", parsed.SearchText, StringComparison.Ordinal);
     }
 
@@ -184,6 +187,9 @@ public sealed class ContractRegistryTests : IDisposable
         Assert.True(ContractRegistryOfficialClient.IsAllowedAttachmentUrl("https://smlouvy.gov.cz/smlouva/soubor/12345/doc.pdf"));
         Assert.False(ContractRegistryOfficialClient.IsAllowedAttachmentUrl("https://smlouvy.gov.cz/smlouva/12345"));
         Assert.False(ContractRegistryOfficialClient.IsAllowedAttachmentUrl("http://smlouvy.gov.cz/smlouva/soubor/12345/doc.pdf"));
+        Assert.False(ContractRegistryOfficialClient.IsAllowedAttachmentUrl("https://smlouvy.gov.cz/smlouva/soubor/12345/doc.pdf/../../admin"));
+        Assert.False(ContractRegistryOfficialClient.IsAllowedAttachmentUrl("https://smlouvy.gov.cz/smlouva/soubor/../doc.pdf"));
+        Assert.False(ContractRegistryOfficialClient.IsAllowedAttachmentUrl("https://smlouvy.gov.cz/smlouva/soubor/12345/doc.pdf?x=1"));
 
         string indexXml = """
             <index xmlns="http://portal.gov.cz/rejstriky/ISRS/1.2/">
@@ -261,6 +267,48 @@ public sealed class ContractRegistryTests : IDisposable
 
         Assert.False(RetentionRuleMatcher.Matches(valueRule, policeContract));
         Assert.True(RetentionRuleMatcher.Matches(valueRule, policeContract with { ValueWithVatCzk = 1_500_000m }));
+    }
+
+    [Fact]
+    public void RetentionRuleMatcher_MatchesKeywordsAsWordPrefixesWithinTheirField()
+    {
+        var rule = new RetentionRule { Name = "Stavby", SubjectContains = ["stavby"], PartyNameContains = ["škoda auto"] };
+
+        Assert.True(RetentionRuleMatcher.Matches(rule, new ContractSummary { Subject = "Stavby silnic" }));
+        Assert.False(RetentionRuleMatcher.Matches(rule, new ContractSummary { Subject = "Podpora výstavby" }));
+        Assert.False(RetentionRuleMatcher.Matches(rule, new ContractSummary { Publisher = "Stavby s.r.o.", Subject = "Opravy" }));
+        Assert.True(RetentionRuleMatcher.Matches(rule, new ContractSummary { Subject = "Opravy" }, [new() { Name = "ŠKODA AUTO a.s." }]));
+        Assert.False(RetentionRuleMatcher.Matches(rule, new ContractSummary { Subject = "Opravy" }, [new() { Name = "Škodovka" }]));
+    }
+
+    [Fact]
+    public void SyncAttachments_MatchesFilesByHashAndKeepsOnesRemovedUpstream()
+    {
+        ParsedAttachment a = new("a.pdf", "sha256", "aa", "https://smlouvy.gov.cz/smlouva/soubor/1/a.pdf");
+        ParsedAttachment b = new("b.pdf", "sha256", "bb", "https://smlouvy.gov.cz/smlouva/soubor/2/b.pdf");
+        ParsedAttachment c = new("c.pdf", "sha256", "cc", "https://smlouvy.gov.cz/smlouva/soubor/3/c.pdf");
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var contract = new CrContractEntry();
+
+        ContractRegistryStore.SyncAttachments(contract, [a, b], now);
+
+        CrAttachmentEntry archivedB = contract.Attachments.Single(e => e.HashValue == "bb");
+        archivedB.LocalStatus = (int)LocalAttachmentStatus.Downloaded;
+        archivedB.StoragePath = "b.pdf";
+
+        // Upstream drops the first file, which used to shift the others into its position.
+        ContractRegistryStore.SyncAttachments(contract, [b, c], now.AddDays(1));
+
+        Assert.Equal(3, contract.Attachments.Count);
+        Assert.Equal("b.pdf", archivedB.StoragePath);
+        Assert.Null(archivedB.RemovedUpstreamAt);
+        Assert.Equal(now.AddDays(1), contract.Attachments.Single(e => e.HashValue == "aa").RemovedUpstreamAt);
+        Assert.Equal(2, contract.Attachments.Single(e => e.HashValue == "cc").AttachmentIndex);
+
+        ContractRegistryStore.SyncAttachments(contract, [a, b, c], now.AddDays(2));
+
+        Assert.Equal(3, contract.Attachments.Count);
+        Assert.All(contract.Attachments, e => Assert.Null(e.RemovedUpstreamAt));
     }
 
     [Fact]

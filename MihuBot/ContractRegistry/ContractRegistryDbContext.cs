@@ -33,10 +33,15 @@ public sealed class ContractRegistryDbContext(DbContextOptions<ContractRegistryD
             entity.HasIndex(e => e.DeletedUpstreamAt).HasFilter("deleted_upstream_at IS NOT NULL");
             entity.HasIndex(e => e.LinkedContractId).HasFilter("linked_contract_id IS NOT NULL");
 
-            entity
-                .HasGeneratedTsVectorColumn(e => e.SearchVector, "simple", e => e.SearchText)
-                .HasIndex(e => e.SearchVector)
-                .HasMethod("GIN");
+            // Each field gets its own weight so filters can match words from just that field (e.g. "policie:*A" only matches publishers).
+            entity.Property(e => e.SearchVector).HasComputedColumnSql(
+                $"setweight(to_tsvector('simple', publisher_search_text), '{SearchWeights.Publisher}') || " +
+                $"setweight(to_tsvector('simple', party_search_text), '{SearchWeights.Party}') || " +
+                $"setweight(to_tsvector('simple', subject_search_text), '{SearchWeights.Subject}') || " +
+                "to_tsvector('simple', search_text)",
+                stored: true);
+
+            entity.HasIndex(e => e.SearchVector).HasMethod("GIN");
 
             // Searches default to current versions; a smaller index over just those keeps common-term lookups cheaper.
             entity.HasIndex(e => e.SearchVector, "IX_cr_contracts_search_vector_active")
@@ -214,6 +219,19 @@ public sealed class CrContractEntry
     public int AttachmentCount { get; set; }
 
     [Required]
+    [Column("publisher_search_text")]
+    public string PublisherSearchText { get; set; } = string.Empty;
+
+    [Required]
+    [Column("party_search_text")]
+    public string PartySearchText { get; set; } = string.Empty;
+
+    [Required]
+    [Column("subject_search_text")]
+    public string SubjectSearchText { get; set; } = string.Empty;
+
+    /// <summary>Normalized text of every other searchable field (identifiers, data boxes, attachment names, notes).</summary>
+    [Required]
     [Column("search_text")]
     public string SearchText { get; set; } = string.Empty;
 
@@ -344,6 +362,10 @@ public sealed class CrAttachmentEntry
     [Column("content_embedding_chunks")]
     public int ContentEmbeddingChunks { get; set; }
 
+    /// <summary>When the file was removed or replaced in the upstream metadata. The row (and any local copy) is kept.</summary>
+    [Column("removed_upstream_at")]
+    public DateTimeOffset? RemovedUpstreamAt { get; set; }
+
     public CrContractEntry Contract { get; set; }
 }
 
@@ -393,4 +415,12 @@ public enum ContractBacklogQueue : short
 {
     Embeddings = 0,
     Attachments = 1,
+}
+
+/// <summary>The <c>tsvector</c> weights of the individually searchable fields in <see cref="CrContractEntry.SearchVector"/>.</summary>
+public static class SearchWeights
+{
+    public const char Publisher = 'A';
+    public const char Party = 'B';
+    public const char Subject = 'C';
 }
