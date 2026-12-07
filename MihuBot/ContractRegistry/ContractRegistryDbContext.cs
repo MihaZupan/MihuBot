@@ -31,6 +31,7 @@ public sealed class ContractRegistryDbContext(DbContextOptions<ContractRegistryD
         modelBuilder.Entity<CrContractEntry>(entity =>
         {
             entity.HasIndex(e => e.DeletedUpstreamAt).HasFilter("deleted_upstream_at IS NOT NULL");
+            entity.HasIndex(e => e.LinkedContractId).HasFilter("linked_contract_id IS NOT NULL");
 
             entity
                 .HasGeneratedTsVectorColumn(e => e.SearchVector, "simple", e => e.SearchText)
@@ -200,6 +201,15 @@ public sealed class CrContractEntry
     [Column("note")]
     public string Note { get; set; }
 
+    [Column("price_not_stated_reason")]
+    public string PriceNotStatedReason { get; set; }
+
+    [Column("procurement_number")]
+    public string ProcurementNumber { get; set; }
+
+    [Column("linked_contract_id")]
+    public string LinkedContractId { get; set; }
+
     [Column("attachment_count")]
     public int AttachmentCount { get; set; }
 
@@ -258,6 +268,9 @@ public sealed class CrPartyEntry
 
     [Column("is_payer")]
     public string IsPayer { get; set; }
+
+    [Column("type")]
+    public string Type { get; set; }
 
     public CrContractEntry Contract { get; set; }
 }

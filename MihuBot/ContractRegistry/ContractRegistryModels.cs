@@ -101,6 +101,7 @@ public sealed record ContractSummary
     public string? Publisher { get; init; }
     public string? PublisherIco { get; init; }
     public string? Reference { get; init; }
+    public string? LinkedContractId { get; init; }
     public decimal? ValueWithoutVatCzk { get; init; }
     public decimal? ValueWithVatCzk { get; init; }
     public string? ForeignCurrency { get; init; }
@@ -122,6 +123,9 @@ public sealed record ContractParty
     public string? Department { get; init; }
     public string? IsRecipient { get; init; }
     public string? IsPayer { get; init; }
+
+    /// <summary>The <c>identifikace</c> party type code: PO, PFO, OVM or FO.</summary>
+    public string? Type { get; init; }
 }
 
 public sealed record ContractAttachmentInfo
@@ -154,8 +158,17 @@ public sealed record ContractDetail
     public IReadOnlyList<ContractParty> Parties { get; init; } = [];
     public string? ApprovedBy { get; init; }
     public string? Note { get; init; }
+    public string? PriceNotStatedReason { get; init; }
+    public string? ProcurementNumber { get; init; }
     public IReadOnlyList<ContractAttachmentInfo> Attachments { get; init; } = [];
     public IReadOnlyList<ContractSummary> AllVersions { get; init; } = [];
+
+    /// <summary>The current (or latest) version of the contract <see cref="ContractSummary.LinkedContractId"/> refers to, if known locally.</summary>
+    public ContractSummary? LinkedParent { get; init; }
+
+    /// <summary>The current (or latest) version of each contract linking to this one.</summary>
+    public IReadOnlyList<ContractSummary> FollowUps { get; init; } = [];
+
     public string RawMetadataJson { get; init; } = string.Empty;
 }
 
@@ -263,6 +276,16 @@ public sealed record ParsedContractRecord
     public decimal? ForeignCurrencyValue { get; init; }
     public string? ApprovedBy { get; init; }
     public string? Note { get; init; }
+
+    /// <summary>The <c>cenaNeuvedena</c> reason the contract value isn't stated (e.g. a trade secret).</summary>
+    public string? PriceNotStatedReason { get; init; }
+
+    /// <summary>The <c>evidencniCisloZakazky</c> public procurement registry (VVZ) number.</summary>
+    public string? ProcurementNumber { get; init; }
+
+    /// <summary>The <c>navazanyZaznam</c> contract ID (<c>idSmlouvy</c>) this contract amends or follows up on.</summary>
+    public string? LinkedContractId { get; init; }
+
     public IReadOnlyList<ContractParty> Parties { get; init; } = [];
     public IReadOnlyList<ParsedAttachment> Attachments { get; init; } = [];
     public required string SearchText { get; init; }

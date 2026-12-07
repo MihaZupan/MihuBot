@@ -17,7 +17,7 @@ partial class ContractRegistryDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261206221746_AddWorkBacklog";
+    public override string LastMigrationId => "20261207005113_AddLinkedContractsAndExtraFields";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -240,6 +240,10 @@ partial class ContractRegistryDbContextModelSnapshot : ModelSnapshot
                     .HasColumnType("timestamp with time zone")
                     .HasColumnName("last_seen_at");
 
+                b.Property<string>("LinkedContractId")
+                    .HasColumnType("text")
+                    .HasColumnName("linked_contract_id");
+
                 b.Property<int>("Month")
                     .HasColumnType("integer")
                     .HasColumnName("month");
@@ -247,6 +251,14 @@ partial class ContractRegistryDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("Note")
                     .HasColumnType("text")
                     .HasColumnName("note");
+
+                b.Property<string>("PriceNotStatedReason")
+                    .HasColumnType("text")
+                    .HasColumnName("price_not_stated_reason");
+
+                b.Property<string>("ProcurementNumber")
+                    .HasColumnType("text")
+                    .HasColumnName("procurement_number");
 
                 b.Property<string>("PublishedAt")
                     .HasColumnType("text")
@@ -321,6 +333,9 @@ partial class ContractRegistryDbContextModelSnapshot : ModelSnapshot
 
                 b.HasIndex("DeletedUpstreamAt")
                     .HasFilter("deleted_upstream_at IS NOT NULL");
+
+                b.HasIndex("LinkedContractId")
+                    .HasFilter("linked_contract_id IS NOT NULL");
 
                 var index = b.HasIndex("SearchVector");
 
@@ -459,6 +474,10 @@ partial class ContractRegistryDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("Name")
                     .HasColumnType("text")
                     .HasColumnName("name");
+
+                b.Property<string>("Type")
+                    .HasColumnType("text")
+                    .HasColumnName("type");
 
                 b.HasKey("ContractId", "PartyIndex");
 

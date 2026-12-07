@@ -37,6 +37,9 @@ public static class ContractMetadataParser
         string? approvedBy = ChildText(contract, "schvalil");
         string? note = ChildText(contract, "poznamka");
         string? department = ChildText(contract, "utvar");
+        string? linkedContractId = TrimmedChildText(contract, "navazanyZaznam");
+        string? priceNotStatedReason = TrimmedChildText(contract, "cenaNeuvedena");
+        string? procurementNumber = TrimmedChildText(contract, "evidencniCisloZakazky");
 
         decimal? valueWithoutVat = ParseDecimal(ChildText(contract, "hodnotaBezDph"));
         decimal? valueWithVat = ParseDecimal(ChildText(contract, "hodnotaVcetneDph"));
@@ -84,9 +87,9 @@ public static class ContractMetadataParser
             subject,
             publisherName,
             partyTokens,
-            [contractId, effectiveVersionId, publisherIco, reference, publisherDataBox],
+            [contractId, effectiveVersionId, publisherIco, reference, publisherDataBox, procurementNumber],
             attachmentNames,
-            [approvedBy, note, department]);
+            [approvedBy, note, department, priceNotStatedReason]);
 
         return new ParsedContractRecord
         {
@@ -107,6 +110,9 @@ public static class ContractMetadataParser
             ForeignCurrencyValue = foreignCurrencyValue,
             ApprovedBy = approvedBy,
             Note = note,
+            PriceNotStatedReason = priceNotStatedReason,
+            ProcurementNumber = procurementNumber,
+            LinkedContractId = linkedContractId,
             Parties = parties,
             Attachments = attachments,
             SearchText = searchText,
@@ -114,7 +120,7 @@ public static class ContractMetadataParser
         };
     }
 
-    public static string SerializeStructuredJson(ContractSummary summary, ContractParty? publisher, IReadOnlyList<ContractParty> parties, string? approvedBy, string? note, IReadOnlyList<ContractAttachmentInfo> attachments) =>
+    public static string SerializeStructuredJson(ContractSummary summary, ContractParty? publisher, IReadOnlyList<ContractParty> parties, string? approvedBy, string? note, string? priceNotStatedReason, string? procurementNumber, IReadOnlyList<ContractAttachmentInfo> attachments) =>
         JsonSerializer.Serialize(new
         {
             summary,
@@ -122,6 +128,8 @@ public static class ContractMetadataParser
             parties,
             approvedBy,
             note,
+            priceNotStatedReason,
+            procurementNumber,
             attachments,
         }, s_indentedJsonOptions);
 
@@ -334,6 +342,7 @@ public static class ContractMetadataParser
         Department = ChildText(element, "utvar"),
         IsRecipient = ChildText(element, "prijemce"),
         IsPayer = ChildText(element, "platce"),
+        Type = TrimmedChildText(element, "identifikace"),
     };
 
     public static string BuildSearchText(string? subject, string? publisher, IEnumerable<string> partyTokens, IEnumerable<string?> identifiers, IEnumerable<string> attachmentNames, IEnumerable<string?> notes)
@@ -372,6 +381,9 @@ public static class ContractMetadataParser
         [.. element.Elements().Where(e => string.Equals(e.Name.LocalName, localName, StringComparison.Ordinal))];
 
     private static string? ChildText(XElement? element, string localName) => Child(element, localName)?.Value;
+
+    private static string? TrimmedChildText(XElement? element, string localName) =>
+        ChildText(element, localName)?.Trim() is { Length: > 0 } text ? text : null;
 
     private static bool? ParseBool(string? value)
     {

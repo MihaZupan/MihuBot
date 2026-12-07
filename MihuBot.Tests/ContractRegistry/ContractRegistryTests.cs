@@ -61,6 +61,7 @@ public sealed class ContractRegistryTests : IDisposable
                   <nazev>Dodavatel s.r.o.</nazev>
                   <ico>27123456</ico>
                   <datovaSchranka>ab12cd3</datovaSchranka>
+                  <identifikace>PO</identifikace>
                 </smluvniStrana>
                 <predmet>Nákup služebních vozidel</predmet>
                 <datumUzavreni>2026-11-10</datumUzavreni>
@@ -72,6 +73,9 @@ public sealed class ContractRegistryTests : IDisposable
                   <mena>EUR</mena>
                 </ciziMena>
                 <schvalil>Jan Novák</schvalil>
+                <navazanyZaznam>2207870</navazanyZaznam>
+                <cenaNeuvedena>podléhá obchodnímu tajemství</cenaNeuvedena>
+                <evidencniCisloZakazky> Z2025-054414 </evidencniCisloZakazky>
               </smlouva>
               <prilohy>
                 <priloha>
@@ -98,12 +102,17 @@ public sealed class ContractRegistryTests : IDisposable
         Assert.Equal("EUR", parsed.ForeignCurrency);
         Assert.Equal(48_000.25m, parsed.ForeignCurrencyValue);
         Assert.Equal("Jan Novák", parsed.ApprovedBy);
+        Assert.Equal("2207870", parsed.LinkedContractId);
+        Assert.Equal("podléhá obchodnímu tajemství", parsed.PriceNotStatedReason);
+        Assert.Equal("Z2025-054414", parsed.ProcurementNumber);
         Assert.Single(parsed.Parties);
+        Assert.Equal("PO", parsed.Parties[0].Type);
         Assert.Equal("27123456", parsed.Parties[0].Ico);
         Assert.Equal("Dodavatel s.r.o.", parsed.Parties[0].Name);
         Assert.Single(parsed.Attachments);
         Assert.Equal("smlouva_vozidla.pdf", parsed.Attachments[0].FileName);
         Assert.Contains("nakup sluzebnich vozidel", parsed.SearchText, StringComparison.Ordinal);
+        Assert.Contains("obchodnimu tajemstvi", parsed.SearchText, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -103,6 +103,25 @@
                                 {
                                     <dt>Reference</dt><dd>@_selectedDetail.Summary.Reference</dd>
                                 }
+                                @if (!string.IsNullOrWhiteSpace(_selectedDetail.ProcurementNumber))
+                                {
+                                    <dt>Procurement no.</dt><dd>@_selectedDetail.ProcurementNumber</dd>
+                                }
+                                @if (_selectedDetail.Summary.LinkedContractId is { } linkedContractId)
+                                {
+                                    <dt>Follows up on</dt>
+                                    <dd>
+                                        @if (_selectedDetail.LinkedParent is { } parent)
+                                        {
+                                            <a href="@BuildUrl(parent.Id, _applied)">@linkedContractId</a>
+                                            <span class="text-muted ms-1">@parent.Subject</span>
+                                        }
+                                        else
+                                        {
+                                            @linkedContractId <span class="text-muted ms-1">(not in local copy)</span>
+                                        }
+                                    </dd>
+                                }
                                 @if (_selectedDetail.Summary.ValueWithVatCzk.HasValue)
                                 {
                                     <dt>Value (incl. VAT)</dt><dd>@_selectedDetail.Summary.ValueWithVatCzk.Value.ToString("N2", CultureInfo.InvariantCulture) CZK</dd>
@@ -114,6 +133,10 @@
                                 @if (!string.IsNullOrWhiteSpace(_selectedDetail.Summary.ForeignCurrency) && _selectedDetail.Summary.ForeignCurrencyValue.HasValue)
                                 {
                                     <dt>Foreign value</dt><dd>@_selectedDetail.Summary.ForeignCurrencyValue.Value.ToString("N2", CultureInfo.InvariantCulture) @_selectedDetail.Summary.ForeignCurrency</dd>
+                                }
+                                @if (!string.IsNullOrWhiteSpace(_selectedDetail.PriceNotStatedReason))
+                                {
+                                    <dt>Price not stated</dt><dd>@_selectedDetail.PriceNotStatedReason</dd>
                                 }
                                 @if (!string.IsNullOrWhiteSpace(_selectedDetail.ApprovedBy))
                                 {
@@ -170,7 +193,13 @@
                                 @foreach (ContractParty party in _selectedDetail.Parties)
                                 {
                                     <div class="border border-secondary rounded p-2 mb-2">
-                                        <div><strong>@(party.Name ?? "(Unnamed)")</strong></div>
+                                        <div>
+                                            <strong>@(party.Name ?? "(Unnamed)")</strong>
+                                            @if (!string.IsNullOrWhiteSpace(party.Type))
+                                            {
+                                                <span class="badge bg-secondary ms-1" title="@party.Type">@FormatPartyType(party.Type)</span>
+                                            }
+                                        </div>
                                         <div class="small text-muted">
                                             @if (!string.IsNullOrWhiteSpace(party.Ico))
                                             {
@@ -351,6 +380,44 @@
                                                     }
                                                 </td>
                                                 <td>@(v.Subject ?? "(No subject)")</td>
+                                            </tr>
+                                        }
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    }
+
+                    @if (_selectedDetail.FollowUps.Count > 0)
+                    {
+                        <div class="mb-4">
+                            <h3 class="h6 text-uppercase text-muted">Follow-up Contracts (@_selectedDetail.FollowUps.Count)</h3>
+                            <div class="table-responsive">
+                                <table class="table table-dark table-sm align-middle mb-0">
+                                    <thead>
+                                        <tr>
+                                            <th scope="col">Contract ID</th>
+                                            <th scope="col">Published</th>
+                                            <th scope="col">Status</th>
+                                            <th scope="col">Subject</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        @foreach (ContractSummary f in _selectedDetail.FollowUps)
+                                        {
+                                            <tr @key="f.Id">
+                                                <td>
+                                                    <a href="@BuildUrl(f.Id, _applied)">@(f.ContractId ?? f.Id.ToString())</a>
+                                                </td>
+                                                <td>@(f.Published ?? "—")</td>
+                                                <td>
+                                                    @FormatVersionStatus(f.Active)
+                                                    @if (f.DeletedUpstreamAt is not null)
+                                                    {
+                                                        <span class="badge bg-warning text-dark ms-1">Deleted upstream</span>
+                                                    }
+                                                </td>
+                                                <td>@(f.Subject ?? "(No subject)")</td>
                                             </tr>
                                         }
                                     </tbody>
@@ -1347,6 +1414,15 @@
         true => "Current",
         false => "Historical",
         null => "Unspecified"
+    };
+
+    private static string FormatPartyType(string type) => type switch
+    {
+        "PO" => "Legal entity",
+        "PFO" => "Sole trader",
+        "OVM" => "Public authority",
+        "FO" => "Individual",
+        _ => type
     };
 
     private static string FormatBytes(long bytes)

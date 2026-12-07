@@ -424,19 +424,7 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             }
             : null;
 
-        List<ContractParty> parties = row.Parties
-            .OrderBy(p => p.PartyIndex)
-            .Select(p => new ContractParty
-            {
-                Name = p.Name,
-                Ico = p.Ico,
-                DataBox = p.DataBox,
-                Address = p.Address,
-                Department = p.Department,
-                IsRecipient = p.IsRecipient,
-                IsPayer = p.IsPayer,
-            })
-            .ToList();
+        List<ContractParty> parties = [.. row.Parties.OrderBy(p => p.PartyIndex).Select(ToParty)];
 
         List<ContractAttachmentInfo> attachments = row.Attachments
             .OrderBy(a => a.AttachmentIndex)
@@ -459,7 +447,9 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             ? await GetVersionsByContractIdAsync(summary.ContractId, cancellationToken)
             : [summary];
 
-        string structuredJson = ContractMetadataParser.SerializeStructuredJson(summary, publisherDetail, parties, row.ApprovedBy, row.Note, attachments);
+        List<ContractSummary> linkedContracts = await GetLinkedContractsAsync(db, summary, cancellationToken);
+
+        string structuredJson = ContractMetadataParser.SerializeStructuredJson(summary, publisherDetail, parties, row.ApprovedBy, row.Note, row.PriceNotStatedReason, row.ProcurementNumber, attachments);
 
         return new ContractDetail
         {
@@ -468,10 +458,38 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             Parties = parties,
             ApprovedBy = row.ApprovedBy,
             Note = row.Note,
+            PriceNotStatedReason = row.PriceNotStatedReason,
+            ProcurementNumber = row.ProcurementNumber,
             Attachments = attachments,
             AllVersions = versions,
+            LinkedParent = linkedContracts.FirstOrDefault(c => c.ContractId == summary.LinkedContractId),
+            FollowUps = [.. linkedContracts.Where(c => c.ContractId != summary.LinkedContractId)],
             RawMetadataJson = structuredJson,
         };
+    }
+
+    /// <summary>Loads the contract this one links to and the contracts linking to it, one entry per contract: its current version if there is one, otherwise the latest.</summary>
+    private static async Task<List<ContractSummary>> GetLinkedContractsAsync(ContractRegistryDbContext db, ContractSummary summary, CancellationToken cancellationToken)
+    {
+        string? parentId = summary.LinkedContractId;
+        string? ownId = string.IsNullOrWhiteSpace(summary.ContractId) ? null : summary.ContractId;
+
+        if (parentId is null && ownId is null)
+        {
+            return [];
+        }
+
+        List<ContractSummary> candidates = await db.Contracts.AsNoTracking()
+            .Where(c => (parentId != null && c.ContractId == parentId) || (ownId != null && c.LinkedContractId == ownId))
+            .OrderByDescending(c => c.Id)
+            .Take(500)
+            .Select(ToSummaryExpression)
+            .ToListAsync(cancellationToken);
+
+        return [.. candidates
+            .GroupBy(c => c.ContractId)
+            .Select(g => g.FirstOrDefault(c => c.Active == true) ?? g.First())
+            .OrderBy(c => c.Published, StringComparer.Ordinal)];
     }
 
     public async Task<IReadOnlyList<ContractSummary>> GetVersionsByContractIdAsync(string contractId, CancellationToken cancellationToken)
@@ -525,16 +543,7 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             .GroupBy(p => p.ContractId)
             .ToDictionary(
                 g => g.Key,
-                g => (IReadOnlyList<ContractParty>)g.Select(p => new ContractParty
-                {
-                    Name = p.Name,
-                    Ico = p.Ico,
-                    DataBox = p.DataBox,
-                    Address = p.Address,
-                    Department = p.Department,
-                    IsRecipient = p.IsRecipient,
-                    IsPayer = p.IsPayer,
-                }).ToList());
+                g => (IReadOnlyList<ContractParty>)[.. g.Select(ToParty)]);
     }
 
     private const int EnqueueChunkSize = 50_000;
@@ -1094,6 +1103,9 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             contract.ForeignCurrencyValue = record.ForeignCurrencyValue;
             contract.ApprovedBy = record.ApprovedBy;
             contract.Note = record.Note;
+            contract.PriceNotStatedReason = record.PriceNotStatedReason;
+            contract.ProcurementNumber = record.ProcurementNumber;
+            contract.LinkedContractId = record.LinkedContractId;
             contract.AttachmentCount = record.Attachments.Count;
             contract.SearchText = record.SearchText;
             contract.ContentHash = record.ContentHash;
@@ -1150,6 +1162,7 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             entry.Department = party.Department;
             entry.IsRecipient = party.IsRecipient;
             entry.IsPayer = party.IsPayer;
+            entry.Type = party.Type;
         }
 
         db.Parties.RemoveRange(existing.Values);
@@ -1331,6 +1344,7 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         Publisher = c.Publisher,
         PublisherIco = c.PublisherIco,
         Reference = c.Reference,
+        LinkedContractId = c.LinkedContractId,
         ValueWithoutVatCzk = c.ValueWithoutVatCzk,
         ValueWithVatCzk = c.ValueWithVatCzk,
         ForeignCurrency = c.ForeignCurrency,
@@ -1350,6 +1364,7 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         Department = p.Department,
         IsRecipient = p.IsRecipient,
         IsPayer = p.IsPayer,
+        Type = p.Type,
     };
 
     private static ContractSummary ToSummary(CrContractEntry c) => new()
@@ -1365,6 +1380,7 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         Publisher = c.Publisher,
         PublisherIco = c.PublisherIco,
         Reference = c.Reference,
+        LinkedContractId = c.LinkedContractId,
         ValueWithoutVatCzk = c.ValueWithoutVatCzk,
         ValueWithVatCzk = c.ValueWithVatCzk,
         ForeignCurrency = c.ForeignCurrency,
