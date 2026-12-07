@@ -761,23 +761,23 @@
                                                 <td class="small text-muted">
                                                     @if (rule.PublisherIcos.Length > 0)
                                                     {
-                                                        <div>Pub IČO: @string.Join(", ", rule.PublisherIcos.Take(4))@(rule.PublisherIcos.Length > 4 ? $" (+{rule.PublisherIcos.Length - 4})" : "")</div>
+                                                        <div>Pub IČO: @FormatCriteriaList(rule.PublisherIcos)</div>
                                                     }
                                                     @if (rule.PublisherNameContains.Length > 0)
                                                     {
-                                                        <div>Publisher: @string.Join(", ", rule.PublisherNameContains)</div>
+                                                        <div>Publisher: @FormatCriteriaList(rule.PublisherNameContains)</div>
                                                     }
                                                     @if (rule.PartyIcos.Length > 0)
                                                     {
-                                                        <div>Party IČO: @string.Join(", ", rule.PartyIcos)</div>
+                                                        <div>Party IČO: @FormatCriteriaList(rule.PartyIcos)</div>
                                                     }
                                                     @if (rule.PartyNameContains.Length > 0)
                                                     {
-                                                        <div>Party: @string.Join(", ", rule.PartyNameContains)</div>
+                                                        <div>Party: @FormatCriteriaList(rule.PartyNameContains)</div>
                                                     }
                                                     @if (rule.SubjectContains.Length > 0)
                                                     {
-                                                        <div>Subject: @string.Join(", ", rule.SubjectContains)</div>
+                                                        <div>Subject: @FormatCriteriaList(rule.SubjectContains)</div>
                                                     }
                                                     @if (rule.MinValueCzk.HasValue)
                                                     {
@@ -1344,6 +1344,9 @@
         _errorMessage = null;
         _noticeMessage = $"Saved retention rule '{rule.Name}'. Matching existing contracts are being queued in the background.";
     }
+
+    private static string FormatCriteriaList(string[] values) =>
+        values.Length > 3 ? $"{string.Join(", ", values.Take(3))} (+{values.Length - 3})" : string.Join(", ", values);
 
     private static string[] SplitCsv(string input) =>
         string.IsNullOrWhiteSpace(input)

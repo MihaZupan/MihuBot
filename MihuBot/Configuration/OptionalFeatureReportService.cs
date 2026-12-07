@@ -29,6 +29,11 @@ public sealed class OptionalFeatureReportService(IConfiguration configuration, I
 
         Console.WriteLine(message);
 
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
         try
         {
             await discord.WaitUntilInitializedAsync();

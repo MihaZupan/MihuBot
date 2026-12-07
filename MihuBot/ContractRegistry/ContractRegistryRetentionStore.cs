@@ -4,7 +4,7 @@ namespace MihuBot.ContractRegistry;
 
 public sealed class ContractRegistryRetentionStore
 {
-    private readonly SynchronizedLocalJsonStore<List<RetentionRule>> _store = new(Path.Combine(Constants.StateDirectory, "ContractRegistryRetentionRules.json"));
+    private readonly SynchronizedLocalJsonStore<List<RetentionRule>> _store = new("ContractRegistryRetentionRules.json");
 
     public IReadOnlyList<RetentionRule> GetRules() =>
         _store.Query(list => list.Select(Clone).ToList());
