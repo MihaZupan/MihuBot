@@ -1,10 +1,12 @@
 using System.IO.Compression;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Text;
 using System.Xml.Linq;
 using MihuBot.ContractRegistry;
 using MihuBot.ContractRegistry.Extraction;
+using Microsoft.Extensions.Time.Testing;
 
 namespace MihuBot.Tests.ContractRegistry;
 
@@ -54,6 +56,74 @@ public sealed class ContractRegistryTests : IDisposable
 
         await Assert.ThrowsAsync<HttpRequestException>(async () => await download);
         Assert.Equal("CONNECT data.smlouvy.gov.cz:443 HTTP/1.1", requestLine);
+    }
+
+    [Fact]
+    public async Task DownloadAttachmentAsync_SpacesRequestsFiveSecondsApart()
+    {
+        var time = new FakeTimeProvider();
+        using var client = new ContractRegistryOfficialClient(new RegistryResponseHandler(_ => new(HttpStatusCode.NotFound)), time);
+        Assert.Equal(LocalAttachmentStatus.MissingUpstream, (await DownloadAttachmentAsync(client)).Status);
+
+        Task<DownloadedAttachmentResult> next = DownloadAttachmentAsync(client);
+        time.Advance(TimeSpan.FromSeconds(4));
+        Assert.False(next.IsCompleted);
+
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(LocalAttachmentStatus.MissingUpstream, (await next.WaitAsync(TimeSpan.FromSeconds(5))).Status);
+    }
+
+    [Theory]
+    [InlineData("delta", 90)]
+    [InlineData("date", 90)]
+    [InlineData("missing", 300)]
+    public async Task DownloadAttachmentAsync_Enforces429CooldownWithoutDelayingMetadata(string header, int expectedSeconds)
+    {
+        var time = new FakeTimeProvider();
+        TimeSpan cooldown = TimeSpan.FromSeconds(expectedSeconds);
+        int attachmentRequests = 0;
+        using var client = new ContractRegistryOfficialClient(new RegistryResponseHandler(request =>
+        {
+            if (request.RequestUri == new Uri(ContractRegistryOfficialClient.IndexUrl))
+            {
+                return new(HttpStatusCode.BadGateway);
+            }
+
+            if (++attachmentRequests > 1)
+            {
+                return new(HttpStatusCode.NotFound);
+            }
+
+            var response = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+            response.Headers.RetryAfter = header switch
+            {
+                "delta" => new RetryConditionHeaderValue(cooldown),
+                "date" => new RetryConditionHeaderValue(time.GetUtcNow() + cooldown),
+                _ => null,
+            };
+            return response;
+        }), time);
+
+        Assert.Equal(LocalAttachmentStatus.Failed, (await DownloadAttachmentAsync(client)).Status);
+
+        Task<DownloadedAttachmentResult> next = DownloadAttachmentAsync(client);
+        HttpRequestException metadataError = await Assert.ThrowsAsync<HttpRequestException>(async () => await client.DownloadIndexAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(HttpStatusCode.BadGateway, metadataError.StatusCode);
+
+        time.Advance(cooldown - TimeSpan.FromSeconds(1));
+        Assert.Equal(1, attachmentRequests);
+
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(LocalAttachmentStatus.MissingUpstream, (await next.WaitAsync(TimeSpan.FromSeconds(5))).Status);
+    }
+
+    private static Task<DownloadedAttachmentResult> DownloadAttachmentAsync(ContractRegistryOfficialClient client) =>
+        client.DownloadAttachmentAsync("https://smlouvy.gov.cz/smlouva/soubor/12345/doc.pdf", null, null, "", 1024, CancellationToken.None);
+
+    private sealed class RegistryResponseHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(respond(request));
     }
 
     [Fact]

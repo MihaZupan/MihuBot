@@ -16,14 +16,34 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
 {
     public const string IndexUrl = "https://data.smlouvy.gov.cz/index.xml";
     private const long MaxIndexBytes = 12_000_000;
-    private const int MetadataRequestIntervalMs = 210;
-    private const int AttachmentRequestIntervalMs = 500;
+    private static readonly TimeSpan MetadataRequestInterval = TimeSpan.FromMilliseconds(210);
+    private static readonly TimeSpan AttachmentRequestInterval = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan DefaultAttachmentCooldown = TimeSpan.FromMinutes(5);
 
     private readonly HttpClient _http;
-    private readonly SemaphoreSlim _rateLock = new(1, 1);
-    private long _nextRequestTicks;
+    private readonly TimeProvider _timeProvider;
+    private readonly long _startedAt;
+    private readonly object _rateLock = new();
+    private TimeSpan _nextMetadataRequest;
+    private TimeSpan _nextAttachmentRequest;
 
     public ContractRegistryOfficialClient(string? proxyUrl = null)
+        : this(CreateHandler(proxyUrl), TimeProvider.System)
+    {
+    }
+
+    internal ContractRegistryOfficialClient(HttpMessageHandler handler, TimeProvider timeProvider)
+    {
+        _timeProvider = timeProvider;
+        _startedAt = timeProvider.GetTimestamp();
+        _http = new HttpClient(handler)
+        {
+            MaxResponseContentBufferSize = MaxIndexBytes,
+        };
+        _http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    }
+
+    private static HttpClientHandler CreateHandler(string? proxyUrl)
     {
         Uri? proxyUri = null;
 
@@ -34,19 +54,13 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
             throw new ArgumentException("ContractRegistry:ProxyUrl must be an absolute HTTP or HTTPS proxy URL.", nameof(proxyUrl));
         }
 
-        var handler = new HttpClientHandler
+        return new HttpClientHandler
         {
             AllowAutoRedirect = false,
             AutomaticDecompression = DecompressionMethods.None,
             UseCookies = false,
             Proxy = proxyUri is null ? null : new WebProxy(proxyUri),
         };
-
-        _http = new HttpClient(handler)
-        {
-            MaxResponseContentBufferSize = MaxIndexBytes,
-        };
-        _http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
     }
 
     public static bool IsAllowedMetadataUrl(string? url) =>
@@ -57,7 +71,7 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
 
     public async Task<List<RegistryMonthManifest>> DownloadIndexAsync(CancellationToken cancellationToken)
     {
-        await WaitForRequestSlotAsync(MetadataRequestIntervalMs, cancellationToken);
+        await WaitForRequestSlotAsync(attachment: false, cancellationToken);
 
         byte[] xml = await _http.GetByteArrayAsync(IndexUrl, cancellationToken);
         return ParseIndexXml(xml);
@@ -155,7 +169,7 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
             throw new InvalidDataException($"Disallowed metadata URL: {manifest.Url}");
         }
 
-        await WaitForRequestSlotAsync(MetadataRequestIntervalMs, cancellationToken);
+        await WaitForRequestSlotAsync(attachment: false, cancellationToken);
 
         using HttpResponseMessage response = await _http.GetAsync(manifest.Url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         response.EnsureSuccessStatusCode();
@@ -228,9 +242,27 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
             return new DownloadedAttachmentResult(LocalAttachmentStatus.FailedPermanently, 0, null, $"Disallowed attachment URL: {upstreamUrl}");
         }
 
-        await WaitForRequestSlotAsync(AttachmentRequestIntervalMs, cancellationToken);
+        await WaitForRequestSlotAsync(attachment: true, cancellationToken);
 
         using HttpResponseMessage response = await _http.GetAsync(upstreamUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+
+        if (response.StatusCode == HttpStatusCode.TooManyRequests)
+        {
+            TimeSpan? retryAfter = response.Headers.RetryAfter?.Delta ?? (response.Headers.RetryAfter?.Date - _timeProvider.GetUtcNow());
+            TimeSpan cooldown = retryAfter is { } delay && delay >= TimeSpan.Zero ? delay : DefaultAttachmentCooldown;
+
+            lock (_rateLock)
+            {
+                TimeSpan resumeAt = _timeProvider.GetElapsedTime(_startedAt) + cooldown;
+
+                if (resumeAt > _nextAttachmentRequest)
+                {
+                    _nextAttachmentRequest = resumeAt;
+                }
+            }
+
+            return new DownloadedAttachmentResult(LocalAttachmentStatus.Failed, 0, null, $"HTTP 429; requested attachment cooldown: {cooldown:c}.");
+        }
 
         if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
         {
@@ -240,7 +272,7 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
         if (!response.IsSuccessStatusCode)
         {
             // Other client errors won't resolve by retrying; server errors, timeouts and throttling are retried with backoff.
-            bool permanent = (int)response.StatusCode is >= 400 and < 500 && response.StatusCode is not (HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests);
+            bool permanent = (int)response.StatusCode is >= 400 and < 500 && response.StatusCode != HttpStatusCode.RequestTimeout;
             LocalAttachmentStatus status = permanent ? LocalAttachmentStatus.FailedPermanently : LocalAttachmentStatus.Failed;
             return new DownloadedAttachmentResult(status, 0, null, $"HTTP {(int)response.StatusCode}");
         }
@@ -311,33 +343,34 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
         _ => null,
     };
 
-    private async Task WaitForRequestSlotAsync(int minIntervalMs, CancellationToken cancellationToken)
+    private async Task WaitForRequestSlotAsync(bool attachment, CancellationToken cancellationToken)
     {
-        await _rateLock.WaitAsync(cancellationToken);
-
-        try
+        while (true)
         {
-            long now = Stopwatch.GetTimestamp();
-            long waitTicks = _nextRequestTicks - now;
+            cancellationToken.ThrowIfCancellationRequested();
+            TimeSpan delay;
 
-            if (waitTicks > 0)
+            lock (_rateLock)
             {
-                TimeSpan delay = TimeSpan.FromSeconds((double)waitTicks / Stopwatch.Frequency);
-                await Task.Delay(delay, cancellationToken);
+                ref TimeSpan nextRequest = ref (attachment ? ref _nextAttachmentRequest : ref _nextMetadataRequest);
+                TimeSpan now = _timeProvider.GetElapsedTime(_startedAt);
+                delay = nextRequest - now;
+
+                if (delay <= TimeSpan.Zero)
+                {
+                    nextRequest = now + (attachment ? AttachmentRequestInterval : MetadataRequestInterval);
+                    return;
+                }
             }
 
-            _nextRequestTicks = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * (minIntervalMs / 1000.0));
-        }
-        finally
-        {
-            _rateLock.Release();
+            // A Retry-After deadline can exceed the maximum delay supported by a timer.
+            await Task.Delay(delay > TimeSpan.FromDays(1) ? TimeSpan.FromDays(1) : delay, _timeProvider, cancellationToken);
         }
     }
 
     public void Dispose()
     {
         _http.Dispose();
-        _rateLock.Dispose();
     }
 
     [GeneratedRegex(@"^https://data\.smlouvy\.gov\.cz/(index|dump_\d{4}_\d{2})\.xml$", RegexOptions.CultureInvariant)]
