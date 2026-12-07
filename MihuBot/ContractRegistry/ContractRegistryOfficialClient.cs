@@ -23,13 +23,23 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
     private readonly SemaphoreSlim _rateLock = new(1, 1);
     private long _nextRequestTicks;
 
-    public ContractRegistryOfficialClient()
+    public ContractRegistryOfficialClient(string? proxyUrl = null)
     {
+        Uri? proxyUri = null;
+
+        if (!string.IsNullOrWhiteSpace(proxyUrl) &&
+            (!Uri.TryCreate(proxyUrl, UriKind.Absolute, out proxyUri) ||
+            proxyUri.Scheme is not ("http" or "https")))
+        {
+            throw new ArgumentException("ContractRegistry:ProxyUrl must be an absolute HTTP or HTTPS proxy URL.", nameof(proxyUrl));
+        }
+
         var handler = new HttpClientHandler
         {
             AllowAutoRedirect = false,
             AutomaticDecompression = DecompressionMethods.None,
             UseCookies = false,
+            Proxy = proxyUri is null ? null : new WebProxy(proxyUri),
         };
 
         _http = new HttpClient(handler)

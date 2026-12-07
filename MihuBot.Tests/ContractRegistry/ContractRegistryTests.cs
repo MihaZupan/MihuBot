@@ -1,4 +1,6 @@
 using System.IO.Compression;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Xml.Linq;
 using MihuBot.ContractRegistry;
@@ -28,6 +30,30 @@ public sealed class ContractRegistryTests : IDisposable
         catch
         {
         }
+    }
+
+    [Fact]
+    public async Task DownloadIndexAsync_UsesConfiguredProxy()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var proxy = new TcpListener(IPAddress.Loopback, 0);
+        proxy.Start();
+
+        using var client = new ContractRegistryOfficialClient($"http://{proxy.LocalEndpoint}");
+        Task<List<RegistryMonthManifest>> download = client.DownloadIndexAsync(timeout.Token);
+        using TcpClient connection = await proxy.AcceptTcpClientAsync(timeout.Token);
+        using NetworkStream stream = connection.GetStream();
+        using var reader = new StreamReader(stream);
+        string? requestLine = await reader.ReadLineAsync(timeout.Token);
+
+        while (await reader.ReadLineAsync(timeout.Token) is { Length: > 0 })
+        {
+        }
+
+        await stream.WriteAsync("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), timeout.Token);
+
+        await Assert.ThrowsAsync<HttpRequestException>(async () => await download);
+        Assert.Equal("CONNECT data.smlouvy.gov.cz:443 HTTP/1.1", requestLine);
     }
 
     [Fact]

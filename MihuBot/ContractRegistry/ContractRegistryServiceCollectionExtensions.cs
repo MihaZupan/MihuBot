@@ -31,7 +31,7 @@ public static class ContractRegistryServiceCollectionExtensions
         });
 
         services.AddSingleton<ContractRegistryStore>();
-        services.AddSingleton<ContractRegistryOfficialClient>();
+        services.AddSingleton(_ => new ContractRegistryOfficialClient(configuration["ContractRegistry:ProxyUrl"]));
         services.AddSingleton<ContractRegistryRetentionStore>();
 
         services.AddSingleton<ContractRegistrySyncService>();
