@@ -1,0 +1,38 @@
+@page "/contracts/{ContractRowId:long}/attachments/{AttachmentIndex:int}"
+@layout Layout.EmptyLayout
+@using MihuBot.ContractRegistry
+@inject ContractRegistryService Registry
+
+@* PDFs often carry a meaningless embedded title (e.g. "Untitled") that browsers show instead of the file name, so wrap them in a page we control the title of. *@
+@if (_attachment is not null)
+{
+    <PageTitle>@_attachment.FileName</PageTitle>
+
+    <iframe src="@_attachment.LocalUrl" title="@_attachment.FileName" style="position: fixed; inset: 0; width: 100%; height: 100%; border: 0;"></iframe>
+}
+else
+{
+    <PageTitle>Attachment not found</PageTitle>
+
+    <p class="p-3">This attachment isn't archived locally. <a href="contracts/@ContractRowId">Back to the contract</a></p>
+}
+
+@code {
+    [Parameter]
+    public long ContractRowId { get; set; }
+
+    [Parameter]
+    public int AttachmentIndex { get; set; }
+
+    [CascadingParameter]
+    private HttpContext HttpContext { get; set; }
+
+    private ContractAttachmentInfo _attachment;
+
+    protected override async Task OnInitializedAsync()
+    {
+        ContractDetail detail = await Registry.GetContractAsync(ContractRowId, HttpContext.RequestAborted);
+
+        _attachment = detail?.Attachments.FirstOrDefault(a => a.Index == AttachmentIndex && a.LocalStatus == LocalAttachmentStatus.Downloaded && !string.IsNullOrEmpty(a.LocalUrl));
+    }
+}

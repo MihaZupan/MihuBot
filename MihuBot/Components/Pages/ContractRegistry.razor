@@ -271,7 +271,7 @@
                                                 <td>
                                                     @if (att.LocalStatus == LocalAttachmentStatus.Downloaded && !string.IsNullOrEmpty(att.LocalUrl))
                                                     {
-                                                        <a class="btn btn-sm btn-outline-info me-1" href="@att.LocalUrl" target="_blank">View local</a>
+                                                        <a class="btn btn-sm btn-outline-info me-1" href="@(att.LocalUrl.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase) ? $"contracts/{_selectedDetail.Summary.Id}/attachments/{att.Index}" : att.LocalUrl)" target="_blank">View</a>
                                                         <a class="btn btn-sm btn-outline-secondary me-1" href="@att.LocalUrl" download="@att.FileName">Download</a>
                                                         @if (_canManage)
                                                         {
