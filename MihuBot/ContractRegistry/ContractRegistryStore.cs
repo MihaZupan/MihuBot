@@ -444,8 +444,6 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             {
                 Index = a.AttachmentIndex,
                 FileName = a.FileName,
-                HashAlgorithm = a.HashAlgorithm,
-                HashValue = a.HashValue,
                 LocalStatus = (LocalAttachmentStatus)a.LocalStatus,
                 LocalUrl = a.LocalStatus == (int)LocalAttachmentStatus.Downloaded && !string.IsNullOrEmpty(a.StoragePath)
                     ? ContractRegistryAttachmentService.GetPublicStorageUrl(a.StoragePath)

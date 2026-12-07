@@ -128,8 +128,6 @@ public sealed record ContractAttachmentInfo
 {
     public int Index { get; init; }
     public string FileName { get; init; } = string.Empty;
-    public string? HashAlgorithm { get; init; }
-    public string? HashValue { get; init; }
     public LocalAttachmentStatus LocalStatus { get; init; }
     public string? LocalUrl { get; init; }
     public long? LocalSizeBytes { get; init; }

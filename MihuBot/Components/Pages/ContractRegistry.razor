@@ -204,7 +204,6 @@
                                     <thead>
                                         <tr>
                                             <th scope="col">File</th>
-                                            <th scope="col">Checksum</th>
                                             <th scope="col">Local Archive Status</th>
                                             <th scope="col">Actions</th>
                                         </tr>
@@ -214,16 +213,6 @@
                                         {
                                             <tr @key="att.Index">
                                                 <td>@att.FileName</td>
-                                                <td class="small text-muted font-monospace">
-                                                    @if (!string.IsNullOrWhiteSpace(att.HashValue))
-                                                    {
-                                                        <span>@(att.HashAlgorithm ?? "hash"): @att.HashValue</span>
-                                                    }
-                                                    else
-                                                    {
-                                                        <span>—</span>
-                                                    }
-                                                </td>
                                                 <td>
                                                     @if (att.LocalStatus == LocalAttachmentStatus.Downloaded)
                                                     {
