@@ -91,8 +91,9 @@ the app takes over: it detects new commits on `main` and shells out to the same
 The first build takes a few minutes (SDK download + compile); follow it with
 `docker compose logs -f mihubot`.
 
-Builds use pinned SDK `11.0.100-rc.2.26508.107`, not the daily channel.
-Override it with the container environment variable `MIHUBOT_DOTNET_VERSION`.
+Builds use the latest stable SDK from the .NET `11.0` channel, not daily builds.
+Override the channel with `MIHUBOT_DOTNET_CHANNEL`, or pin an exact SDK with
+`MIHUBOT_DOTNET_VERSION` (takes precedence).
 
 The build script is baked into the image. After changes to `build-latest.sh`,
 rebuild/recreate the container; an app

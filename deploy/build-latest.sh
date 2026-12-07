@@ -23,7 +23,8 @@ BRANCH="${MIHUBOT_BRANCH:-main}"
 COMMIT="${MIHUBOT_COMMIT:-}"
 PROJECT="${MIHUBOT_PROJECT:-MihuBot}"
 RID="${MIHUBOT_RID:-linux-x64}"
-DOTNET_VERSION="${MIHUBOT_DOTNET_VERSION:-11.0.100-rc.2.26508.107}"
+DOTNET_CHANNEL="${MIHUBOT_DOTNET_CHANNEL:-11.0}"
+DOTNET_VERSION="${MIHUBOT_DOTNET_VERSION:-}"
 
 WORKDIR="$(mktemp -d)"
 cleanup() {
@@ -58,7 +59,6 @@ if [ -n "$COMMIT" ] && [ "$SHA" != "$COMMIT" ]; then
     exit 1
 fi
 
-echo "[build] Installing .NET SDK $DOTNET_VERSION ..."
 curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$WORKDIR/dotnet-install.sh"
 chmod +x "$WORKDIR/dotnet-install.sh"
 
@@ -70,7 +70,14 @@ publish() {
 
 cd "$WORKDIR/src"
 
-"$WORKDIR/dotnet-install.sh" --version "$DOTNET_VERSION" --install-dir "$WORKDIR/dotnet"
+if [ -n "$DOTNET_VERSION" ]; then
+    echo "[build] Installing .NET SDK $DOTNET_VERSION ..."
+    "$WORKDIR/dotnet-install.sh" --version "$DOTNET_VERSION" --install-dir "$WORKDIR/dotnet"
+else
+    echo "[build] Installing latest stable .NET SDK from channel $DOTNET_CHANNEL ..."
+    "$WORKDIR/dotnet-install.sh" --channel "$DOTNET_CHANNEL" --quality GA --install-dir "$WORKDIR/dotnet"
+fi
+
 publish "$WORKDIR/dotnet/dotnet"
 
 echo "[build] Packaging $OUT_TARBALL ..."
