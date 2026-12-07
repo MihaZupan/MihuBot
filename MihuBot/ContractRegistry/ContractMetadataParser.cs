@@ -436,7 +436,7 @@ public static class ContractMetadataParser
             AddIfPresent(parts, note);
         }
 
-        return TextNormalization.FoldDiacritics(string.Join(' ', parts));
+        return TextNormalization.ToSearchText(string.Join(' ', parts));
     }
 
     private static XElement? Child(XElement? element, string localName) =>

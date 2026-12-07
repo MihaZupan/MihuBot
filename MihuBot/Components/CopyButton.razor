@@ -1,0 +1,8 @@
+@* Handled by the delegated [data-copy] click listener in wwwroot/app.js, so it also works without interactivity. *@
+<button type="button" class="btn btn-link btn-sm p-0 ms-1 align-baseline" data-copy="@Value" title="Copy" aria-label="Copy @Value"><span class="bi bi-clipboard" aria-hidden="true"></span></button>
+
+@code
+{
+    [Parameter, EditorRequired]
+    public string Value { get; set; }
+}

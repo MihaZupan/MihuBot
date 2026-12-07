@@ -172,6 +172,9 @@ public sealed record ContractDetail
     /// <summary>The current (or latest) version of each contract linking to this one.</summary>
     public IReadOnlyList<ContractSummary> FollowUps { get; init; } = [];
 
+    /// <summary>The most recent current versions of other contracts between the publisher and any of the counterparties, in either direction.</summary>
+    public IReadOnlyList<ContractSummary> ContractsBetweenParties { get; init; } = [];
+
     public string RawMetadataJson { get; init; } = string.Empty;
 }
 
@@ -206,6 +209,23 @@ public sealed class ContractSearchRequest
 
     public ContractSearchRequest Clone() => (ContractSearchRequest)MemberwiseClone();
 }
+
+/// <summary>Aggregate stats over the current versions of contracts an IČO appears in, either as the publisher or as a counterparty.</summary>
+public sealed record ContractEntitySummary
+{
+    public required string Ico { get; init; }
+    public bool AsPublisher { get; init; }
+    public string? Name { get; init; }
+    public int ContractCount { get; init; }
+    public decimal TotalValueCzk { get; init; }
+    public string? FirstSigned { get; init; }
+    public string? LastSigned { get; init; }
+
+    /// <summary>The counterparties (for a publisher) or publishers (for a counterparty) with the most contracts.</summary>
+    public IReadOnlyList<ContractCounterpartStats> TopCounterparts { get; init; } = [];
+}
+
+public sealed record ContractCounterpartStats(string Ico, string? Name, int ContractCount, decimal TotalValueCzk);
 
 public sealed record ContractSearchResponse
 {

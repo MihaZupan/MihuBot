@@ -82,11 +82,11 @@
                         {
                             <span class="badge bg-warning text-dark">Deleted upstream @_selectedDetail.Summary.DeletedUpstreamAt.Value.ToString("yyyy-MM-dd")</span>
                         }
-                        @if (!string.IsNullOrEmpty(_selectedDetail.Summary.ContractId))
+                        @if (!string.IsNullOrEmpty(_selectedDetail.Summary.ContractId) && _selectedDetail.AllVersions.Count > 1)
                         {
                             <a class="btn btn-sm btn-outline-info" href="@SearchUrlWith(r => { r.ContractId = _selectedDetail.Summary.ContractId; r.VersionFilter = ContractVersionFilter.Any; })">All versions (@_selectedDetail.AllVersions.Count)</a>
                         }
-                        <a class="btn btn-sm btn-outline-secondary" href="@($"data:application/json;charset=utf-8,{Uri.EscapeDataString(_selectedDetail.RawMetadataJson)}")" download="@($"contract-{_selectedDetail.Summary.Id}.json")">Download JSON</a>
+                        <a class="btn btn-sm btn-outline-secondary" href="@($"data:application/json;charset=utf-8,{Uri.EscapeDataString(_selectedDetail.RawMetadataJson)}")" download="@($"contract-{_selectedDetail.Summary.VersionId}.json")">Download JSON</a>
                     </div>
                 </div>
                 <div class="card-body">
@@ -94,18 +94,43 @@
                         <div class="col-md-6">
                             <h3 class="h6 text-uppercase text-muted">Overview</h3>
                             <dl class="cr-dl">
-                                <dt>Contract ID</dt><dd>@(_selectedDetail.Summary.ContractId ?? "—")</dd>
-                                <dt>Version ID</dt><dd>@(_selectedDetail.Summary.VersionId ?? "—")</dd>
+                                <dt>Contract ID</dt>
+                                <dd>
+                                    @if (!string.IsNullOrWhiteSpace(_selectedDetail.Summary.ContractId))
+                                    {
+                                        @_selectedDetail.Summary.ContractId
+                                        <CopyButton Value="@_selectedDetail.Summary.ContractId" />
+                                    }
+                                    else
+                                    {
+                                        <span>—</span>
+                                    }
+                                </dd>
+                                <dt>Version ID</dt>
+                                <dd>
+                                    @if (!string.IsNullOrWhiteSpace(_selectedDetail.Summary.VersionId))
+                                    {
+                                        <a href="@($"https://smlouvy.gov.cz/smlouva/{Uri.EscapeDataString(_selectedDetail.Summary.VersionId)}")" target="_blank" rel="noopener noreferrer" title="View on the official portal">@_selectedDetail.Summary.VersionId</a>
+                                        <CopyButton Value="@_selectedDetail.Summary.VersionId" />
+                                    }
+                                    else
+                                    {
+                                        <span>—</span>
+                                    }
+                                </dd>
                                 <dt>Published</dt><dd>@(_selectedDetail.Summary.Published ?? "—")</dd>
                                 <dt>Signed</dt><dd>@(_selectedDetail.Summary.Signed ?? "—")</dd>
-                                <dt>Status</dt><dd>@FormatVersionStatus(_selectedDetail.Summary.Active)</dd>
+                                @if (_selectedDetail.AllVersions.Count > 1 || _selectedDetail.Summary.Active != true)
+                                {
+                                    <dt>Status</dt><dd>@FormatVersionStatus(_selectedDetail.Summary.Active)</dd>
+                                }
                                 @if (!string.IsNullOrWhiteSpace(_selectedDetail.Summary.Reference))
                                 {
                                     <dt>Reference</dt><dd>@_selectedDetail.Summary.Reference</dd>
                                 }
                                 @if (!string.IsNullOrWhiteSpace(_selectedDetail.ProcurementNumber))
                                 {
-                                    <dt>Procurement no.</dt><dd>@_selectedDetail.ProcurementNumber</dd>
+                                    <dt>Procurement no.</dt><dd>@_selectedDetail.ProcurementNumber @SearchIcon(TextSearchUrl(_selectedDetail.ProcurementNumber))</dd>
                                 }
                                 @if (_selectedDetail.Summary.LinkedContractId is { } linkedContractId)
                                 {
@@ -140,7 +165,7 @@
                                 }
                                 @if (!string.IsNullOrWhiteSpace(_selectedDetail.ApprovedBy))
                                 {
-                                    <dt>Approved by</dt><dd>@_selectedDetail.ApprovedBy</dd>
+                                    <dt>Approved by</dt><dd>@_selectedDetail.ApprovedBy @SearchIcon(TextSearchUrl(_selectedDetail.ApprovedBy))</dd>
                                 }
                                 @if (!string.IsNullOrWhiteSpace(_selectedDetail.Note))
                                 {
@@ -164,25 +189,34 @@
                             @if (_selectedDetail.PublisherDetail is { } pub)
                             {
                                 <dl class="cr-dl">
-                                    <dt>Name</dt><dd>@(pub.Name ?? "—")</dd>
+                                    <dt>Name</dt>
+                                    <dd>
+                                        @(pub.Name ?? "—")
+                                        @if (!string.IsNullOrWhiteSpace(pub.Name) && string.IsNullOrWhiteSpace(pub.Ico))
+                                        {
+                                            @SearchIcon(SearchUrlWith(r => r.Publisher = pub.Name))
+                                        }
+                                    </dd>
                                     @if (!string.IsNullOrWhiteSpace(pub.Ico))
                                     {
                                         <dt>IČO</dt>
                                         <dd>
                                             <a href="@SearchUrlWith(r => r.PublisherIco = pub.Ico)">@pub.Ico</a>
+                                            <CopyButton Value="@pub.Ico" />
+                                            @AresLink(pub.Ico)
                                         </dd>
                                     }
                                     @if (!string.IsNullOrWhiteSpace(pub.DataBox))
                                     {
-                                        <dt>Data mailbox</dt><dd>@pub.DataBox</dd>
+                                        <dt>Data mailbox</dt><dd><a href="@TextSearchUrl(pub.DataBox)">@pub.DataBox</a></dd>
                                     }
                                     @if (!string.IsNullOrWhiteSpace(pub.Address))
                                     {
-                                        <dt>Address</dt><dd>@pub.Address</dd>
+                                        <dt>Address</dt><dd><a href="@MapUrl(pub.Address)" target="_blank" rel="noopener noreferrer">@pub.Address</a></dd>
                                     }
                                     @if (!string.IsNullOrWhiteSpace(pub.Department))
                                     {
-                                        <dt>Department</dt><dd>@pub.Department</dd>
+                                        <dt>Department</dt><dd>@pub.Department @SearchIcon(TextSearchUrl(pub.Department))</dd>
                                     }
                                 </dl>
                             }
@@ -195,6 +229,10 @@
                                     <div class="border border-secondary rounded p-2 mb-2">
                                         <div>
                                             <strong>@(party.Name ?? "(Unnamed)")</strong>
+                                            @if (!string.IsNullOrWhiteSpace(party.Name) && string.IsNullOrWhiteSpace(party.Ico))
+                                            {
+                                                @SearchIcon(SearchUrlWith(r => r.Party = party.Name))
+                                            }
                                             @if (!string.IsNullOrWhiteSpace(party.Type))
                                             {
                                                 <span class="badge bg-secondary ms-1" title="@party.Type">@ContractMetadataParser.GetPartyTypeName(party.Type)</span>
@@ -203,15 +241,19 @@
                                         <div class="small text-muted">
                                             @if (!string.IsNullOrWhiteSpace(party.Ico))
                                             {
-                                                <span>IČO: <a href="@SearchUrlWith(r => r.PartyIco = party.Ico)">@party.Ico</a></span>
+                                                <span>IČO: <a href="@SearchUrlWith(r => r.PartyIco = party.Ico)">@party.Ico</a><CopyButton Value="@party.Ico" />@AresLink(party.Ico)</span>
                                             }
                                             @if (!string.IsNullOrWhiteSpace(party.DataBox))
                                             {
-                                                <span class="ms-2">DS: @party.DataBox</span>
+                                                <span class="ms-2">DS: <a href="@TextSearchUrl(party.DataBox)">@party.DataBox</a></span>
+                                            }
+                                            @if (!string.IsNullOrWhiteSpace(party.Department))
+                                            {
+                                                <div class="mt-1">Department: @party.Department @SearchIcon(TextSearchUrl(party.Department))</div>
                                             }
                                             @if (!string.IsNullOrWhiteSpace(party.Address))
                                             {
-                                                <div class="mt-1">@party.Address</div>
+                                                <div class="mt-1"><a href="@MapUrl(party.Address)" target="_blank" rel="noopener noreferrer">@party.Address</a></div>
                                             }
                                         </div>
                                     </div>
@@ -425,6 +467,38 @@
                             </div>
                         </div>
                     }
+
+                    @if (_selectedDetail.ContractsBetweenParties.Count > 0)
+                    {
+                        <div class="mb-4">
+                            <h3 class="h6 text-uppercase text-muted">Other Contracts Between These Parties (latest @_selectedDetail.ContractsBetweenParties.Count)</h3>
+                            <div class="table-responsive">
+                                <table class="table table-dark table-sm align-middle mb-0">
+                                    <thead>
+                                        <tr>
+                                            <th scope="col">Published</th>
+                                            <th scope="col">Publisher</th>
+                                            <th scope="col">Subject</th>
+                                            <th scope="col" class="text-end">Value (CZK)</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        @foreach (ContractSummary c in _selectedDetail.ContractsBetweenParties)
+                                        {
+                                            decimal? value = c.ValueWithVatCzk ?? c.ValueWithoutVatCzk;
+
+                                            <tr @key="c.Id">
+                                                <td class="text-nowrap">@(c.Published is { Length: >= 10 } p ? p[..10] : c.Published ?? "—")</td>
+                                                <td>@(c.Publisher ?? "—")</td>
+                                                <td><a href="@BuildUrl(c.Id, _applied)">@(c.Subject ?? "(No subject)")</a></td>
+                                                <td class="text-end text-nowrap">@(value.HasValue ? value.Value.ToString("N0", CultureInfo.InvariantCulture) : "—")</td>
+                                            </tr>
+                                        }
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    }
                 </div>
             </div>
         }
@@ -578,6 +652,14 @@
                     </div>
                     <pre class="card-body small text-light mb-0" style="max-height: 60vh; overflow: auto;">@_queryPlan</pre>
                 </div>
+            }
+
+            @foreach (ContractEntitySummary entitySummary in new[] { _publisherSummary, _partySummary })
+            {
+                if (entitySummary is not null)
+                {
+                    @RenderEntitySummary(entitySummary)
+                }
             }
 
             @if (_isLoading && _response is null)
@@ -946,6 +1028,8 @@
     private bool _forceSearch;
     private ContractRegistryStatus _status;
     private ContractSearchResponse _response;
+    private ContractEntitySummary _publisherSummary;
+    private ContractEntitySummary _partySummary;
     private ContractDetail _selectedDetail;
     private IReadOnlyList<RetentionRule> _rules = [];
 
@@ -1084,12 +1168,18 @@
 
         try
         {
+            Task<ContractEntitySummary> publisherSummaryTask = LoadEntitySummaryAsync(_publisherSummary, _applied.PublisherIco, asPublisher: true);
+            Task<ContractEntitySummary> partySummaryTask = LoadEntitySummaryAsync(_partySummary, _applied.PartyIco, asPublisher: false);
             ContractSearchResponse response = await Registry.SearchAsync(_applied.Clone(), CancellationToken.None);
+            ContractEntitySummary publisherSummary = await publisherSummaryTask;
+            ContractEntitySummary partySummary = await partySummaryTask;
 
             if (searchVersion == _searchVersion)
             {
                 _response = response;
                 _noticeMessage = response.Notice;
+                _publisherSummary = publisherSummary;
+                _partySummary = partySummary;
             }
         }
         catch (Exception ex)
@@ -1190,6 +1280,87 @@
         request.Page = 1;
         return BuildUrl(null, request);
     }
+
+    private static string MapUrl(string address) => $"https://www.openstreetmap.org/search?query={Uri.EscapeDataString(address)}";
+
+    private string TextSearchUrl(string query) => SearchUrlWith(r =>
+    {
+        r.Query = query;
+        r.SearchMode = ContractSearchMode.Fts;
+    });
+
+    private static RenderFragment SearchIcon(string url) =>
+        @<a href="@url" class="ms-1" title="Search for this"><span class="bi bi-search" aria-hidden="true"></span></a>;
+
+    private static RenderFragment AresLink(string ico) =>
+        @<a href="@($"https://ares.gov.cz/ekonomicke-subjekty?ico={Uri.EscapeDataString(ico)}")" class="ms-1" target="_blank" rel="noopener noreferrer" title="Open in the ARES business register"><span class="bi bi-box-arrow-up-right" aria-hidden="true"></span></a>;
+
+    private async Task<ContractEntitySummary> LoadEntitySummaryAsync(ContractEntitySummary current, string ico, bool asPublisher)
+    {
+        string normalized = TextNormalization.NormalizeIco(ico);
+
+        if (normalized.Length == 0)
+        {
+            return null;
+        }
+
+        if (current?.Ico == normalized)
+        {
+            return current;
+        }
+
+        return await Registry.GetEntitySummaryAsync(normalized, asPublisher, CancellationToken.None);
+    }
+
+    private string CounterpartSearchUrl(ContractEntitySummary summary, string counterpartIco) => summary.AsPublisher
+        ? SearchUrlWith(r => r.PartyIco = counterpartIco)
+        : SearchUrlWith(r => r.PublisherIco = counterpartIco);
+
+    private RenderFragment RenderEntitySummary(ContractEntitySummary summary) =>
+        @<div class="card bg-dark border-info mb-3">
+            <div class="card-header">
+                <span class="text-muted">@(summary.AsPublisher ? "Publisher" : "Counterparty")</span>
+                <strong class="ms-1">@(summary.Name ?? "(Unknown)")</strong>
+                <span class="ms-2">IČO @summary.Ico</span>
+                <CopyButton Value="@summary.Ico" />
+                @AresLink(summary.Ico)
+            </div>
+            <div class="card-body">
+                @if (summary.ContractCount == 0)
+                {
+                    <div class="text-muted">No current contracts in the local copy.</div>
+                }
+                else
+                {
+                    <div class="d-flex flex-wrap gap-4 mb-2">
+                        <div><div class="small text-muted">Current contracts</div><div class="fs-5">@summary.ContractCount.ToString("N0", CultureInfo.InvariantCulture)</div></div>
+                        <div><div class="small text-muted">Total value</div><div class="fs-5">@summary.TotalValueCzk.ToString("N0", CultureInfo.InvariantCulture) CZK</div></div>
+                        <div><div class="small text-muted">First signed</div><div class="fs-5">@(summary.FirstSigned ?? "—")</div></div>
+                        <div><div class="small text-muted">Last signed</div><div class="fs-5">@(summary.LastSigned ?? "—")</div></div>
+                    </div>
+
+                    @if (summary.TopCounterparts.Count > 0)
+                    {
+                        <div class="small text-muted mb-1">@(summary.AsPublisher ? "Top counterparties" : "Top publishers")</div>
+                        <table class="table table-dark table-sm align-middle mb-0">
+                            <tbody>
+                                @foreach (ContractCounterpartStats counterpart in summary.TopCounterparts)
+                                {
+                                    <tr @key="counterpart.Ico">
+                                        <td>
+                                            <a href="@CounterpartSearchUrl(summary, counterpart.Ico)" title="Show contracts between these parties">@(counterpart.Name ?? "(Unnamed)")</a>
+                                            <span class="small text-muted ms-1">IČO @counterpart.Ico</span>
+                                        </td>
+                                        <td class="text-end text-nowrap">@counterpart.ContractCount.ToString("N0", CultureInfo.InvariantCulture) @(counterpart.ContractCount == 1 ? "contract" : "contracts")</td>
+                                        <td class="text-end text-nowrap">@counterpart.TotalValueCzk.ToString("N0", CultureInfo.InvariantCulture) CZK</td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    }
+                }
+            </div>
+        </div>;
 
     private static string BuildUrl(long? contractId, ContractSearchRequest request, bool rulesTab = false)
     {

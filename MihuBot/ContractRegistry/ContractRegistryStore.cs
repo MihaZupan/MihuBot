@@ -435,6 +435,7 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             : [summary];
 
         List<ContractSummary> linkedContracts = await GetLinkedContractsAsync(db, summary, cancellationToken);
+        List<ContractSummary> contractsBetweenParties = await GetContractsBetweenPartiesAsync(db, row, cancellationToken);
 
         string structuredJson = ContractMetadataParser.SerializeStructuredJson(summary, publisherDetail, parties, row.ApprovedBy, row.Note, row.PriceNotStatedReason, row.ProcurementNumber, attachments);
 
@@ -451,7 +452,97 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
             AllVersions = versions,
             LinkedParent = linkedContracts.FirstOrDefault(c => c.ContractId == summary.LinkedContractId),
             FollowUps = [.. linkedContracts.Where(c => c.ContractId != summary.LinkedContractId)],
+            ContractsBetweenParties = contractsBetweenParties,
             RawMetadataJson = structuredJson,
+        };
+    }
+
+    private static async Task<List<ContractSummary>> GetContractsBetweenPartiesAsync(ContractRegistryDbContext db, CrContractEntry row, CancellationToken cancellationToken)
+    {
+        string? publisherIco = row.PublisherIco;
+        string[] partyIcos = [.. row.Parties.Select(p => p.Ico).Where(ico => !string.IsNullOrEmpty(ico) && ico != publisherIco).Distinct()];
+
+        if (string.IsNullOrEmpty(publisherIco) || partyIcos.Length == 0)
+        {
+            return [];
+        }
+
+        IQueryable<CrContractEntry> current = db.Contracts.AsNoTracking().Where(c => c.Active == true && c.ContractId != row.ContractId);
+
+        // Two separate branches so each can use its own IČO index.
+        IQueryable<CrContractEntry> published = current.Where(c => c.PublisherIco == publisherIco && c.Parties.Any(p => partyIcos.Contains(p.Ico)));
+        IQueryable<CrContractEntry> received = current.Where(c => partyIcos.Contains(c.PublisherIco) && c.Parties.Any(p => p.Ico == publisherIco));
+
+        return await published.Concat(received)
+            .OrderByDescending(c => c.PublishedAt)
+            .ThenByDescending(c => c.Id)
+            .Take(20)
+            .Select(ToSummaryExpression)
+            .ToListAsync(cancellationToken);
+    }
+
+    public async Task<ContractEntitySummary?> GetEntitySummaryAsync(string ico, bool asPublisher, CancellationToken cancellationToken)
+    {
+        ico = TextNormalization.NormalizeIco(ico);
+
+        if (ico.Length == 0)
+        {
+            return null;
+        }
+
+        await using ContractRegistryDbContext db = await dbFactory.CreateDbContextAsync(cancellationToken);
+
+        IQueryable<CrContractEntry> contracts = db.Contracts.AsNoTracking().Where(c => c.Active == true);
+        contracts = asPublisher
+            ? contracts.Where(c => c.PublisherIco == ico)
+            : contracts.Where(c => c.Parties.Any(p => p.Ico == ico));
+
+        var totals = await contracts
+            .GroupBy(_ => 1)
+            .Select(g => new
+            {
+                Count = g.Count(),
+                TotalValue = g.Sum(c => c.EffectiveValueCzk),
+                FirstSigned = g.Min(c => c.SignedAt),
+                LastSigned = g.Max(c => c.SignedAt),
+            })
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (totals is null)
+        {
+            return new ContractEntitySummary { Ico = ico, AsPublisher = asPublisher };
+        }
+
+        string? name = asPublisher
+            ? await contracts.OrderByDescending(c => c.Id).Select(c => c.Publisher).FirstOrDefaultAsync(cancellationToken)
+            : await db.Parties.Where(p => p.Ico == ico).OrderByDescending(p => p.ContractId).Select(p => p.Name).FirstOrDefaultAsync(cancellationToken);
+
+        var topCounterparts = asPublisher
+            ? await db.Parties
+                .Where(p => p.Ico != null && p.Ico != ico && p.Contract.Active == true && p.Contract.PublisherIco == ico)
+                .GroupBy(p => p.Ico)
+                .Select(g => new { Ico = g.Key, Name = g.Max(p => p.Name), Count = g.Count(), TotalValue = g.Sum(p => p.Contract.EffectiveValueCzk) })
+                .OrderByDescending(s => s.Count)
+                .Take(10)
+                .ToListAsync(cancellationToken)
+            : await contracts
+                .Where(c => c.PublisherIco != null && c.PublisherIco != ico)
+                .GroupBy(c => c.PublisherIco)
+                .Select(g => new { Ico = g.Key, Name = g.Max(c => c.Publisher), Count = g.Count(), TotalValue = g.Sum(c => c.EffectiveValueCzk) })
+                .OrderByDescending(s => s.Count)
+                .Take(10)
+                .ToListAsync(cancellationToken);
+
+        return new ContractEntitySummary
+        {
+            Ico = ico,
+            AsPublisher = asPublisher,
+            Name = name,
+            ContractCount = totals.Count,
+            TotalValueCzk = totals.TotalValue ?? 0,
+            FirstSigned = totals.FirstSigned,
+            LastSigned = totals.LastSigned,
+            TopCounterparts = [.. topCounterparts.Select(s => new ContractCounterpartStats(s.Ico, s.Name, s.Count, s.TotalValue ?? 0))],
         };
     }
 
@@ -841,7 +932,7 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
         if (!string.IsNullOrEmpty(record.ExtractedText))
         {
             entry.ExtractedText = record.ExtractedText;
-            entry.ExtractedSearchText = TextNormalization.FoldDiacritics(record.ExtractedText);
+            entry.ExtractedSearchText = TextNormalization.ToSearchText(record.ExtractedText);
             entry.ExtractedBy = record.ExtractedBy;
             entry.ExtractedAt = DateTimeOffset.UtcNow;
             entry.ContentEmbeddingPending = true;

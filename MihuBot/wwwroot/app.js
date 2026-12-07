@@ -14,6 +14,19 @@
         }
     });
 
+    document.addEventListener("click", async event => {
+        const button = event.target.closest("[data-copy]");
+        if (!button) {
+            return;
+        }
+
+        await navigator.clipboard.writeText(button.dataset.copy);
+
+        const icon = button.querySelector(".bi");
+        icon?.classList.replace("bi-clipboard", "bi-check2");
+        setTimeout(() => icon?.classList.replace("bi-check2", "bi-clipboard"), 1500);
+    });
+
     // Blazor can remove a hovered control without firing mouseleave.
     new MutationObserver(records => {
         for (const record of records) {

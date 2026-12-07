@@ -69,6 +69,12 @@ public static partial class TextNormalization
     // Prefix-matching very short terms ("a:*", "po:*") expands to huge parts of the GIN index, so only longer terms get a prefix match.
     public static string ToTsQueryTerm(string term) => term.Length >= 3 ? $"{term}:*" : term;
 
+    /// <summary>
+    /// Folds diacritics and reduces the text to the same words <see cref="ExtractSearchTerms"/> produces, separated by spaces.
+    /// PostgreSQL's parser would otherwise keep tokens such as "a.s.", "s.r.o." or "file-name.pdf" intact, which query terms never match.
+    /// </summary>
+    public static string ToSearchText(string? input) => NonWordRegex().Replace(FoldDiacritics(input), " ").Trim();
+
     public static string NormalizeIco(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -85,4 +91,7 @@ public static partial class TextNormalization
 
     [GeneratedRegex(@"[\p{L}\p{N}]+", RegexOptions.CultureInvariant)]
     private static partial Regex WordRegex();
+
+    [GeneratedRegex(@"[^\p{L}\p{N}]+", RegexOptions.CultureInvariant)]
+    private static partial Regex NonWordRegex();
 }

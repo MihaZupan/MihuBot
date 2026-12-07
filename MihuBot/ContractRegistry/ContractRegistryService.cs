@@ -160,6 +160,9 @@ public sealed class ContractRegistryService
         };
     }
 
+    public Task<ContractEntitySummary?> GetEntitySummaryAsync(string ico, bool asPublisher, CancellationToken cancellationToken) =>
+        _store.GetEntitySummaryAsync(ico, asPublisher, cancellationToken);
+
     public Task<IReadOnlyList<AttachmentExtractionResult>> CompareAttachmentExtractorsAsync(long contractId, int attachmentIndex, CancellationToken cancellationToken) =>
         _attachmentService.CompareExtractorsAsync(contractId, attachmentIndex, cancellationToken);
 

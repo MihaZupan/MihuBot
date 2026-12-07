@@ -40,9 +40,13 @@ public partial class _20261207005113_AddLinkedContractsAndExtraFields : Migratio
             column: "linked_contract_id",
             filter: "linked_contract_id IS NOT NULL");
 
-        // Existing rows predate these columns; re-importing every month backfills them. Unchanged records keep their
-        // content hash, so this doesn't queue any embedding or attachment work.
+        // Existing rows predate these columns and the word-only search text; re-importing every month backfills both.
+        // Unchanged records keep their content hash, so this doesn't queue any embedding or attachment work.
         migrationBuilder.Sql("UPDATE cr_months SET imported_hash = NULL;");
+
+        // Extracted attachment text used to keep PostgreSQL parser tokens like "a.s." intact, which query terms never matched.
+        // Stripping ASCII punctuation is what matters; other characters already separate tokens.
+        migrationBuilder.Sql("UPDATE cr_attachments SET extracted_search_text = regexp_replace(extracted_search_text, '[[:punct:]]+', ' ', 'g') WHERE extracted_search_text ~ '[[:punct:]]';");
     }
 
     /// <inheritdoc />

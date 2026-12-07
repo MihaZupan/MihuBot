@@ -40,6 +40,15 @@ public sealed class ContractRegistryTests : IDisposable
     }
 
     [Fact]
+    public void ToSearchText_KeepsOnlyTheWordsQueryTermsAreBuiltFrom()
+    {
+        const string Text = "ŠKODA AUTO a.s., Microsoft s.r.o. (smlouva-č.1.pdf)";
+
+        Assert.Equal("skoda auto a s microsoft s r o smlouva c 1 pdf", TextNormalization.ToSearchText(Text));
+        Assert.Equal(TextNormalization.ExtractSearchTerms(Text), TextNormalization.ToSearchText(Text).Split(' '));
+    }
+
+    [Fact]
     public void BuildEmbeddingText_IncludesLinkedContractAndExtraDetails()
     {
         var summary = new ContractSummary { Subject = "Dodatek č. 3", LinkedContractId = "2207870", ForeignCurrency = "EUR", ForeignCurrencyValue = 4000m };
