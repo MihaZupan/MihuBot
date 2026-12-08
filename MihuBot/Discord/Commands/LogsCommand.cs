@@ -1,5 +1,6 @@
 ﻿using MihuBot.DB;
 using MihuBot.Discord;
+using MihuBot.Storage;
 using System.Buffers;
 using System.Text.RegularExpressions;
 
@@ -12,11 +13,20 @@ public sealed partial class LogsCommand : CommandBase
     protected override TimeSpan Cooldown => TimeSpan.FromSeconds(10);
     protected override int CooldownToleranceCount => 50;
 
-    private readonly Logger _logger;
+    private const string StorageContainerName = "discord-logs";
+    private const int MaxAttachmentSize = 4 * 1024 * 1024;
+    private static readonly TimeSpan s_storageRetention = TimeSpan.FromHours(1);
 
-    public LogsCommand(Logger logger)
+    private readonly Logger _logger;
+    private readonly StorageService _storage;
+    private readonly HttpClient _http;
+    private StorageClient _storageClient;
+
+    public LogsCommand(Logger logger, StorageService storage, HttpClient http)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _storage = storage;
+        _http = http;
     }
 
     public override async Task ExecuteAsync(CommandContext ctx)
@@ -226,14 +236,17 @@ public sealed partial class LogsCommand : CommandBase
         };
 
         int maxResults = ctx.IsFromAdmin ? int.MaxValue : 10_000;
-        int maxPostFilterExecutions = ctx.IsFromAdmin ? (countOnly ? int.MaxValue - 10 : 50_000_000) : 1_000_000;
+        int? maxPostFilterExecutions = ctx.IsFromAdmin ? null : 1_000_000;
 
         if (!countOnly && maxResults != int.MaxValue)
         {
             postFilters.Add(q => q.Take(maxResults + 1));
         }
 
-        filters.Add(q => q.Take(maxPostFilterExecutions + 1));
+        if (maxPostFilterExecutions is int maxExecutions)
+        {
+            filters.Add(q => q.Take(maxExecutions + 1));
+        }
 
         long postFiltersExecuted = 0;
         postFilters.Insert(0, q => q.Where(_ =>
@@ -262,7 +275,8 @@ public sealed partial class LogsCommand : CommandBase
             return enumerable;
         }
 
-        using var queryCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var queryCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.CancellationToken);
+        queryCts.CancelAfter(TimeSpan.FromSeconds(30));
         Stopwatch stopwatch = Stopwatch.StartNew();
 
         LogDbEntry[] logs = null;
@@ -278,7 +292,7 @@ public sealed partial class LogsCommand : CommandBase
                 logs = await _logger.GetLogsAsync(after, before, CombinedQuery, postFilters.Count == 1 ? null : CombinedFilter, queryCts.Token);
             }
         }
-        catch (Exception ex) when (ex is RegexMatchTimeoutException || queryCts.IsCancellationRequested)
+        catch (Exception ex) when (!ctx.CancellationToken.IsCancellationRequested && (ex is RegexMatchTimeoutException || queryCts.IsCancellationRequested))
         {
             await ctx.ReplyAsync("The query ran for too long", mention: true);
             return;
@@ -325,15 +339,39 @@ public sealed partial class LogsCommand : CommandBase
                 log.ToString(sb, ctx.Discord);
             }
             sb.Append('\n');
-
-            if (sb.Length > 4 * 1024 * 1024)
-            {
-                await ctx.ReplyAsync("Too many results, tighten the filters", mention: true);
-                return;
-            }
         }
 
-        await ctx.Channel.SendTextFileAsync($"Logs-{Snowflake.NextString()}.txt", sb.ToString());
+        string content = sb.ToString();
+        string fileName = $"Logs-{Snowflake.NextString()}.txt";
+
+        if (Encoding.UTF8.GetByteCount(content) <= MaxAttachmentSize)
+        {
+            await ctx.Channel.SendTextFileAsync(fileName, content);
+        }
+        else
+        {
+            StorageClient storage = await GetStorageClientAsync(ctx.CancellationToken);
+
+            using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(content)))
+            {
+                await _storage.UploadAsync(StorageContainerName, fileName, stream, ctx.CancellationToken);
+            }
+
+            string url = storage.GetFileUrl(fileName, s_storageRetention, writeAccess: false);
+            long expiresAt = DateTimeOffset.UtcNow.Add(s_storageRetention).ToUnixTimeSeconds();
+            await ctx.ReplyAsync($"Found {logs.Length} logs: [{fileName}](<{url}>) (expires <t:{expiresAt}:R>)");
+        }
+    }
+
+    private async Task<StorageClient> GetStorageClientAsync(CancellationToken cancellationToken)
+    {
+        if (_storageClient is null)
+        {
+            ContainerDbEntry container = await _storage.EnsureContainerAsync(StorageContainerName, "MihuBot", isPublic: false, s_storageRetention, cancellationToken);
+            _storageClient = new StorageClient(_http, container.Name, container.SasKey, isPublic: false);
+        }
+
+        return _storageClient;
     }
 
     private static bool TryParseBeforeAfter(string line, out bool isBefore, out DateTime time)
