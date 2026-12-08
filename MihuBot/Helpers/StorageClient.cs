@@ -1,5 +1,4 @@
-﻿using System.Buffers.Text;
-using System.Security.Cryptography;
+﻿using MihuBot.Storage;
 
 namespace MihuBot.Helpers;
 
@@ -10,7 +9,7 @@ public sealed class StorageClient
     private readonly HttpClient _http;
     private readonly string _containerName;
     private readonly string _containerUrl;
-    private readonly byte[] _sasKey;
+    private readonly StorageSasToken _sasToken;
     private readonly bool _isPublic;
 
     public string ContainerName => _containerName;
@@ -20,7 +19,7 @@ public sealed class StorageClient
         _http = httpClient;
         _containerName = containerName;
         _containerUrl = $"{Constants.PublicBaseUrl}{PathPrefix}/{containerName}";
-        _sasKey = Encoding.UTF8.GetBytes(sasKey);
+        _sasToken = new StorageSasToken(sasKey);
         _isPublic = isPublic;
     }
 
@@ -31,8 +30,8 @@ public sealed class StorageClient
             return $"{_containerUrl}/{path}";
         }
 
-        string toSign = GetUnsignedUrl($"{PathPrefix}/{_containerName}/{path}", duration, writeAccess);
-        return $"{Constants.PublicBaseUrl}{toSign}&sig={Sign(toSign)}";
+        string fullPath = $"{PathPrefix}/{_containerName}/{path}";
+        return $"{Constants.PublicBaseUrl}{fullPath}?{CreateSasQuery(fullPath, duration, writeAccess)}";
     }
 
     public static string GetFileUrl(string containerSasUrl, string path)
@@ -48,20 +47,13 @@ public sealed class StorageClient
             return _containerUrl;
         }
 
-        string toSign = GetUnsignedUrl(_containerName, duration, writeAccess);
-        return $"{Constants.PublicBaseUrl}{PathPrefix}/{toSign}&sig={Sign(toSign)}";
+        return $"{_containerUrl}?{CreateSasQuery(_containerName, duration, writeAccess)}";
     }
 
-    private static string GetUnsignedUrl(string @base, TimeSpan duration, bool writeAccess)
+    private string CreateSasQuery(string scope, TimeSpan duration, bool writeAccess)
     {
         DateTime expiration = DateTime.UtcNow.Add(duration);
-        return $"{@base}?exp={expiration:yyyy-MM-dd_HH-mm-ss}&w={(writeAccess ? "1" : "0")}";
-    }
-
-    private string Sign(string toSign)
-    {
-        byte[] sig = HMACSHA256.HashData(_sasKey, Encoding.UTF8.GetBytes(toSign));
-        return Base64Url.EncodeToString(sig);
+        return $"{StorageSasToken.QueryParameterName}={_sasToken.Protect(scope, expiration, writeAccess)}";
     }
 
     public async Task<bool> ExistsAsync(string path, CancellationToken cancellationToken = default)

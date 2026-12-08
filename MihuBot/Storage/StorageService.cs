@@ -1,10 +1,7 @@
 using System.Buffers;
-using System.Buffers.Text;
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
-using System.Globalization;
 using System.Net.Mime;
-using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.EntityFrameworkCore;
@@ -37,9 +34,6 @@ public sealed class StorageService
     private readonly ILogger<StorageService> _logger;
     private readonly string _storageDirectory;
     private readonly ConcurrentDictionary<string, byte> _locks = [];
-
-    [InlineArray(32)]
-    private struct SHA256Buffer { private byte _b; }
 
     public StorageService(IDbContextFactory<StorageDbContext> dbContextFactory, ILogger<StorageService> logger, Logger discordLogger)
     {
@@ -228,56 +222,27 @@ public sealed class StorageService
             return false;
         }
 
-        // Check expiration
-        if (!context.Request.Query.TryGetValue("exp", out var expirationStr) ||
-            expirationStr.Count != 1 ||
-            !DateTime.TryParseExact(expirationStr, "yyyy-MM-dd_HH-mm-ss", DateTimeFormatInfo.InvariantInfo, DateTimeStyles.None, out DateTime expiration) ||
-            expiration <= DateTime.UtcNow)
+        if (!context.Request.Query.TryGetValue(StorageSasToken.QueryParameterName, out var tokenValues) ||
+            tokenValues.Count != 1)
         {
             return false;
         }
 
-        // Check signature format
-        SHA256Buffer requestSignature = default;
+        using var sasToken = new StorageSasToken(containerInfo.SasKey);
 
-        if (!context.Request.Query.TryGetValue("sig", out var signatureValues) ||
-            signatureValues.Count != 1 ||
-            signatureValues[0] is not { } signatureValue ||
-            Base64Url.DecodeFromChars(signatureValue, requestSignature, out int charsConsumed, out int bytesWritten) != OperationStatus.Done ||
-            charsConsumed != signatureValue.Length ||
-            bytesWritten != HMACSHA256.HashSizeInBytes)
+        // The token may be scoped to the container or to a particular file
+        if (!sasToken.TryUnprotect(tokenValues[0], container, out DateTime expiration, out bool writeAccess) &&
+            !sasToken.TryUnprotect(tokenValues[0], context.Request.Path.ToString(), out expiration, out writeAccess))
         {
             return false;
         }
 
-        // Check for write access w=1
-        if (!context.Request.Query.TryGetValue("w", out var writeAccess) ||
-            writeAccess.Count != 1 ||
-            writeAccess != "1")
+        if (expiration <= DateTime.UtcNow)
         {
-            writeAccess = "0";
-
-            if (!isReadOnlyRequest)
-            {
-                return false;
-            }
+            return false;
         }
 
-        byte[] key = Encoding.UTF8.GetBytes(containerInfo.SasKey);
-
-        // Signature may be scoped to the container or to a particular file
-        return
-            CheckSignature(key, requestSignature, $"{container}?exp={expirationStr}&w={writeAccess}") ||
-            CheckSignature(key, requestSignature, $"{context.Request.Path}?exp={expirationStr}&w={writeAccess}");
-
-        static bool CheckSignature(ReadOnlySpan<byte> key, ReadOnlySpan<byte> requestSignature, string toSign)
-        {
-            SHA256Buffer actualSignature = default;
-
-            HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(toSign), actualSignature);
-
-            return CryptographicOperations.FixedTimeEquals(actualSignature, requestSignature);
-        }
+        return writeAccess || isReadOnlyRequest;
     }
 
     public async Task<(string? Error, string? SasKey)> TryCreateContainerAsync(string? owner, string? name, bool isPublic, TimeSpan retentionPeriod)

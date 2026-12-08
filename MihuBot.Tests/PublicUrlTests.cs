@@ -39,8 +39,7 @@ public sealed class PublicUrlTests
         {
             var uri = new Uri(url);
             Assert.Equal(Constants.PublicBaseUrl, uri.GetLeftPart(UriPartial.Authority));
-            Assert.Contains("&sig=", uri.Query, StringComparison.Ordinal);
-            Assert.Contains($"&w={(writeAccess ? 1 : 0)}", uri.Query, StringComparison.Ordinal);
+            Assert.Matches("^\\?s=[A-Za-z0-9_-]+$", uri.Query);
         }
     }
 }
