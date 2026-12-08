@@ -17,7 +17,7 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
     public const string IndexUrl = "https://data.smlouvy.gov.cz/index.xml";
     private const long MaxIndexBytes = 12_000_000;
     private static readonly TimeSpan MetadataRequestInterval = TimeSpan.FromMilliseconds(210);
-    private static readonly TimeSpan AttachmentRequestInterval = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan AttachmentRequestInterval = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan DefaultAttachmentCooldown = TimeSpan.FromMinutes(5);
 
     private readonly HttpClient _http;
