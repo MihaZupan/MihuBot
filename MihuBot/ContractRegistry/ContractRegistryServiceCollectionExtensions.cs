@@ -50,5 +50,6 @@ public static class ContractRegistryServiceCollectionExtensions
         services.AddHostedService(sp => sp.GetRequiredService<ContractRegistryEmbeddingService>());
 
         services.AddSingleton<ContractRegistryService>();
+        services.AddHostedService(sp => sp.GetRequiredService<ContractRegistryService>());
     }
 }

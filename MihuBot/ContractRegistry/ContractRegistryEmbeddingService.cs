@@ -5,6 +5,7 @@ using Microsoft.Extensions.VectorData;
 using MihuBot.Configuration;
 using MihuBot.Helpers.AI;
 using Qdrant.Client;
+using Qdrant.Client.Grpc;
 
 #nullable enable
 
@@ -122,6 +123,37 @@ public sealed class ContractRegistryEmbeddingService : BackgroundService
         {
             // The collection is only created once the first embeddings are written; until then the index is simply empty.
             return [];
+        }
+    }
+
+    /// <summary>
+    /// Total number of vectors in the Qdrant collection (contract metadata plus attachment content chunks),
+    /// or null if Qdrant couldn't be reached.
+    /// </summary>
+    public async Task<long?> GetVectorCountAsync(CancellationToken cancellationToken)
+    {
+        if (!IsAvailable)
+        {
+            return 0;
+        }
+
+        try
+        {
+            // A stalled Qdrant shouldn't hold back the rest of the registry stats.
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
+
+            CollectionInfo info = await _qdrantClient!.GetCollectionInfoAsync(CollectionName, timeoutCts.Token);
+            return (long)info.PointsCount;
+        }
+        catch (Exception ex) when (IsMissingCollection(ex))
+        {
+            return 0;
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "Failed to get the ContractRegistry vector count");
+            return null;
         }
     }
 

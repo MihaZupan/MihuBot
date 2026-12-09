@@ -267,6 +267,7 @@ public sealed record ContractRegistryStatus
     public long TotalRecords { get; init; }
     public long DeletedUpstreamRecords { get; init; }
     public long EmbeddedRecords { get; init; }
+    public long? AttachmentContentVectors { get; init; }
     public long EmbeddingBacklog { get; init; }
     public long AttachmentBacklog { get; init; }
     public int ArchivedAttachmentCount { get; init; }

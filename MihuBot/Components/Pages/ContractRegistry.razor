@@ -18,7 +18,7 @@
     <div class="cr-header">
         <div>
             <h1 class="mb-1">Czech Contract Registry</h1>
-            @if (_status is not null && _canManage)
+            @if (_status is not null)
             {
                 <div class="cr-status-strip text-muted">
                     <span>@_status.TotalRecords.ToString("N0") records</span>
@@ -30,7 +30,14 @@
                     <span>@_status.ArchivedAttachmentCount.ToString("N0") local files (@FormatBytes(_status.ArchivedAttachmentBytes))</span>
                     @if (_status.SemanticAvailable)
                     {
-                        <span>@_status.EmbeddedRecords.ToString("N0") vectors</span>
+                        @if (_status.AttachmentContentVectors is long attachmentVectors)
+                        {
+                            <span>Semantic search: @_status.EmbeddedRecords.ToString("N0") contracts and @attachmentVectors.ToString("N0") attachment text chunks (estimated)</span>
+                        }
+                        else
+                        {
+                            <span>Semantic search: @_status.EmbeddedRecords.ToString("N0") contracts (attachment text chunks unavailable)</span>
+                        }
                     }
                     @if (!string.IsNullOrEmpty(_status.LastIndexFetchedUtc))
                     {
@@ -865,7 +872,6 @@
                                 {
                                     <button type="button" class="btn btn-sm btn-outline-warning" @onclick="() => _confirmPrune = true">Prune unmatched files</button>
                                 }
-                                <button type="button" class="btn btn-sm btn-outline-secondary" @onclick="RefreshStatusAsync">Refresh status</button>
                             </div>
                         }
                     </div>
@@ -1086,6 +1092,7 @@
     private string _appliedSearchKey;
     private bool _forceSearch;
     private ContractRegistryStatus _status;
+    private readonly CancellationTokenSource _statusPollCts = new();
     private ContractSearchResponse _response;
     private ContractEntitySummary _publisherSummary;
     private ContractEntitySummary _partySummary;
@@ -1122,6 +1129,7 @@
 
     protected override async Task OnInitializedAsync()
     {
+        _status = Registry.GetStatus();
         AuthenticationState auth = AuthenticationState is not null ? await AuthenticationState : null;
         // Local F5 convenience (off-Linux only): require the connection to have arrived on a loopback endpoint. The URI host and
         // RemoteIpAddress are both client-influenced (Host / X-Forwarded-For), but a remote client can't reach a loopback local address.
@@ -1132,18 +1140,47 @@
 
         Navigation.LocationChanged += OnLocationChanged;
         await ApplyUrlAsync();
+    }
 
-        // The status can be slow to compute and is only shown to admins; load it after the search and not at all while prerendering.
-        if (RendererInfo.IsInteractive && _canManage)
+    protected override void OnAfterRender(bool firstRender)
+    {
+        if (firstRender)
         {
-            await RefreshStatusAsync();
+            _ = PollStatusAsync(_statusPollCts.Token);
         }
     }
 
     public void Dispose()
     {
         Navigation.LocationChanged -= OnLocationChanged;
+        _statusPollCts.Cancel();
         _searchCts?.Cancel();
+    }
+
+    private async Task PollStatusAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+
+            while (await timer.WaitForNextTickAsync(cancellationToken))
+            {
+                await InvokeAsync(() =>
+                {
+                    if (!cancellationToken.IsCancellationRequested)
+                    {
+                        // Progress values are live, so the status changes on (nearly) every poll.
+                        _status = Registry.GetStatus();
+                        StateHasChanged();
+                    }
+                });
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            await DispatchExceptionAsync(ex);
+        }
     }
 
     private void OnLocationChanged(object sender, LocationChangedEventArgs e)
@@ -1211,18 +1248,6 @@
             _forceSearch = false;
             _appliedSearchKey = searchKey;
             await ExecuteSearchAsync();
-        }
-    }
-
-    private async Task RefreshStatusAsync()
-    {
-        try
-        {
-            _status = await Registry.GetStatusAsync(CancellationToken.None);
-        }
-        catch (Exception ex)
-        {
-            _errorMessage = $"Failed to load registry status: {ex.Message}";
         }
     }
 
@@ -1576,7 +1601,7 @@
     {
         bool started = await Registry.TriggerMetadataSyncAsync(CancellationToken.None);
         _noticeMessage = started ? "Metadata sync started in background." : "Metadata sync is already running or unsupported.";
-        await RefreshStatusAsync();
+        _status = Registry.GetStatus();
     }
 
     private async Task PruneAttachmentsAsync()
@@ -1584,7 +1609,6 @@
         _confirmPrune = false;
         int removed = await Registry.PruneUnmatchedAttachmentsAsync(CancellationToken.None);
         _noticeMessage = $"Pruned {removed} attachments that no longer match active rules.";
-        await RefreshStatusAsync();
     }
 
     private async Task ToggleRuleAsync(RetentionRule rule)

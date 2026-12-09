@@ -12,7 +12,7 @@ namespace MihuBot.ContractRegistry;
 /// Coordinates local PostgreSQL metadata search, optional Qdrant semantic/hybrid search,
 /// retention rules, and local-only attachment serving.
 /// </summary>
-public sealed class ContractRegistryService
+public sealed class ContractRegistryService : BackgroundService
 {
     private const string SearchCacheTag = $"{nameof(ContractRegistryService)}/Search";
 
@@ -21,6 +21,9 @@ public sealed class ContractRegistryService
         Expiration = TimeSpan.FromMinutes(5),
         LocalCacheExpiration = TimeSpan.FromMinutes(5),
     };
+
+    private static readonly TimeSpan StatsRefreshInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan StatsViewerTimeout = TimeSpan.FromMinutes(1);
 
     private readonly ContractRegistryStore _store;
     private readonly ContractRegistryRetentionStore _retentionStore;
@@ -31,6 +34,8 @@ public sealed class ContractRegistryService
     private readonly ILogger<ContractRegistryService> _logger;
     private readonly SemaphoreSlim _backfillLock = new(1, 1);
     private volatile string? _backfillProgress;
+    private volatile ContractRegistryStatus? _statsSnapshot;
+    private long _lastStatusRequestTicks;
 
     // Searches and entity summaries over the full registry are expensive (keyword searches also get a large work_mem), so only a few
     // run at once; the rest wait.
@@ -49,10 +54,75 @@ public sealed class ContractRegistryService
         _logger = logger;
     }
 
-    public async Task<ContractRegistryStatus> GetStatusAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Returns the latest database/Qdrant stats snapshot combined with live in-memory progress, or null before the first snapshot.
+    /// Calling this marks the stats as being viewed, which keeps the background refresh running.
+    /// </summary>
+    public ContractRegistryStatus? GetStatus()
+    {
+        Volatile.Write(ref _lastStatusRequestTicks, Environment.TickCount64);
+
+        if (_statsSnapshot is not { } stats)
+        {
+            return null;
+        }
+
+        return stats with
+        {
+            IsMetadataSyncRunning = _syncService.IsRunning,
+            MetadataSyncProgress = _syncService.Progress,
+            LastMetadataSyncError = _syncService.LastError,
+            IsAttachmentSyncRunning = _attachmentService.IsSyncRunning,
+            AttachmentSyncProgress = _attachmentService.SyncProgress,
+            LastAttachmentSyncError = _attachmentService.LastSyncError,
+            RecentAttachmentTimings = _attachmentService.GetRecentAttachmentTimings(),
+            RuleBackfillProgress = _backfillProgress,
+        };
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+        long? lastRefreshTicks = null;
+
+        try
+        {
+            while (await timer.WaitForNextTickAsync(stoppingToken))
+            {
+                long now = Environment.TickCount64;
+                long lastRequest = Volatile.Read(ref _lastStatusRequestTicks);
+
+                // The stats queries aren't cheap, so only keep them fresh while someone is looking at them.
+                if (lastRequest == 0 || now - lastRequest > (long)StatsViewerTimeout.TotalMilliseconds)
+                {
+                    continue;
+                }
+
+                if (lastRefreshTicks is long last && now - last < (long)StatsRefreshInterval.TotalMilliseconds)
+                {
+                    continue;
+                }
+
+                lastRefreshTicks = now;
+
+                try
+                {
+                    _statsSnapshot = await BuildStatsSnapshotAsync(stoppingToken);
+                }
+                catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+                {
+                    _logger.LogWarning(ex, "Failed to refresh contract registry status");
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+    }
+
+    private async Task<ContractRegistryStatus> BuildStatsSnapshotAsync(CancellationToken cancellationToken)
     {
         ContractRegistryStoreStats stats = await _store.GetStoreStatsAsync(cancellationToken);
         (int archivedCount, long archivedBytes) = await _attachmentService.GetArchiveStatsAsync(cancellationToken);
+        long? totalVectors = await _embeddingService.GetVectorCountAsync(cancellationToken);
 
         return new ContractRegistryStatus
         {
@@ -62,19 +132,13 @@ public sealed class ContractRegistryService
             TotalRecords = stats.TotalRecords,
             DeletedUpstreamRecords = stats.DeletedUpstreamRecords,
             EmbeddedRecords = stats.EmbeddedRecords,
+            // Avoid summing the attachment table. Qdrant's point count and the Postgres metadata count can differ while indexing.
+            AttachmentContentVectors = totalVectors is long total ? Math.Max(0, total - stats.EmbeddedRecords) : null,
             EmbeddingBacklog = stats.EmbeddingBacklog,
             AttachmentBacklog = stats.AttachmentBacklog,
             ArchivedAttachmentCount = archivedCount,
             ArchivedAttachmentBytes = archivedBytes,
             LastIndexFetchedUtc = stats.LastIndexFetchedUtc,
-            IsMetadataSyncRunning = _syncService.IsRunning,
-            MetadataSyncProgress = _syncService.Progress,
-            LastMetadataSyncError = _syncService.LastError,
-            IsAttachmentSyncRunning = _attachmentService.IsSyncRunning,
-            AttachmentSyncProgress = _attachmentService.SyncProgress,
-            LastAttachmentSyncError = _attachmentService.LastSyncError,
-            RecentAttachmentTimings = _attachmentService.GetRecentAttachmentTimings(),
-            RuleBackfillProgress = _backfillProgress,
             SemanticAvailable = _embeddingService.IsAvailable,
         };
     }
