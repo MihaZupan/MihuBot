@@ -248,9 +248,6 @@ public sealed record ContractSearchResponse
 
 public sealed record ContractRegistryStoreStats
 {
-    public int TotalMonths { get; init; }
-    public int ImportedMonths { get; init; }
-    public int CurrentMonths { get; init; }
     public long TotalRecords { get; init; }
     public long DeletedUpstreamRecords { get; init; }
     public long EmbeddedRecords { get; init; }
@@ -261,9 +258,6 @@ public sealed record ContractRegistryStoreStats
 
 public sealed record ContractRegistryStatus
 {
-    public int TotalMonths { get; init; }
-    public int ImportedMonths { get; init; }
-    public int CurrentMonths { get; init; }
     public long TotalRecords { get; init; }
     public long DeletedUpstreamRecords { get; init; }
     public long EmbeddedRecords { get; init; }
@@ -284,7 +278,7 @@ public sealed record ContractRegistryStatus
     public bool SemanticAvailable { get; init; }
 }
 
-public sealed record ContractAttachmentTiming(long ContractId, int AttachmentIndex, string FileName, DateTimeOffset CompletedAtUtc, LocalAttachmentStatus? Status, double? DownloadMs, double? UploadMs, double? ExtractionMs, double TotalMs);
+public sealed record ContractAttachmentTiming(long ContractId, int AttachmentIndex, string FileName, DateTimeOffset CompletedAtUtc, LocalAttachmentStatus? Status, double? DownloadMs, double? UploadMs, double? ExtractionMs, double TotalMs, string? LocalUrl = null);
 
 public sealed record RegistryMonthManifest(int Month, string Url, long ExpectedBytes, string HashAlgorithm, string ExpectedHash, string Generated);
 

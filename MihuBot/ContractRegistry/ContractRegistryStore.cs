@@ -22,9 +22,6 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
     {
         await using ContractRegistryDbContext db = await dbFactory.CreateDbContextAsync(cancellationToken);
 
-        int totalMonths = await db.Months.CountAsync(cancellationToken);
-        int importedMonths = await db.Months.CountAsync(m => m.ImportedHash != null, cancellationToken);
-        int currentMonths = await db.Months.CountAsync(m => m.ImportedHash == m.ExpectedHash, cancellationToken);
         long totalRecords = await db.Months.SumAsync(m => (long)(m.RecordCount ?? 0), cancellationToken);
         long deletedRecords = await db.Contracts.LongCountAsync(c => c.DeletedUpstreamAt != null, cancellationToken);
         long embeddedRecords = await db.Embeddings.LongCountAsync(cancellationToken);
@@ -37,15 +34,12 @@ public sealed class ContractRegistryStore(IDbContextFactory<ContractRegistryDbCo
 
         return new ContractRegistryStoreStats
         {
-            TotalMonths = totalMonths,
-            ImportedMonths = importedMonths,
-            CurrentMonths = currentMonths,
             TotalRecords = totalRecords,
             DeletedUpstreamRecords = deletedRecords,
             EmbeddedRecords = embeddedRecords,
             EmbeddingBacklog = embeddingBacklog,
             AttachmentBacklog = attachmentBacklog,
-            LastIndexFetchedUtc = fetched?.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
+            LastIndexFetchedUtc = fetched?.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
         };
     }
 

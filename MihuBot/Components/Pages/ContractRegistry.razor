@@ -22,7 +22,6 @@
             {
                 <div class="cr-status-strip text-muted">
                     <span>@_status.TotalRecords.ToString("N0") records</span>
-                    <span>@_status.CurrentMonths/@_status.TotalMonths months current</span>
                     @if (_status.DeletedUpstreamRecords > 0)
                     {
                         <span>@_status.DeletedUpstreamRecords.ToString("N0") deleted upstream</span>
@@ -32,7 +31,7 @@
                     {
                         @if (_status.AttachmentContentVectors is long attachmentVectors)
                         {
-                            <span>Semantic search: @_status.EmbeddedRecords.ToString("N0") contracts and @attachmentVectors.ToString("N0") attachment text chunks (estimated)</span>
+                            <span>Semantic search: @_status.EmbeddedRecords.ToString("N0") contracts and @attachmentVectors.ToString("N0") attachment text chunks</span>
                         }
                         else
                         {
@@ -41,7 +40,7 @@
                     }
                     @if (!string.IsNullOrEmpty(_status.LastIndexFetchedUtc))
                     {
-                        <span>Index @_status.LastIndexFetchedUtc UTC</span>
+                        <span>Index @_status.LastIndexFetchedUtc</span>
                     }
                 </div>
             }
@@ -326,7 +325,7 @@
                                                 <td>
                                                     @if (att.LocalStatus == LocalAttachmentStatus.Downloaded && !string.IsNullOrEmpty(att.LocalUrl))
                                                     {
-                                                        <a class="btn btn-sm btn-outline-info me-1" href="@(att.LocalUrl.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase) ? $"contracts/{_selectedDetail.Summary.Id}/attachments/{att.Index}" : att.LocalUrl)" target="_blank">View</a>
+                                                        <a class="btn btn-sm btn-outline-info me-1" href="@GetAttachmentViewUrl(_selectedDetail.Summary.Id, att.Index, att.LocalUrl)" target="_blank">View</a>
                                                         <a class="btn btn-sm btn-outline-secondary me-1" href="@att.LocalUrl" download="@att.FileName">Download</a>
                                                         @if (_canManage)
                                                         {
@@ -897,7 +896,6 @@
                                                 <th scope="col" class="text-end">Download (ms)</th>
                                                 <th scope="col" class="text-end">Upload (ms)</th>
                                                 <th scope="col" class="text-end">Extraction (ms)</th>
-                                                <th scope="col" class="text-end">Total (ms)</th>
                                             </tr>
                                         </thead>
                                         <tbody>
@@ -905,14 +903,20 @@
                                             {
                                                 <tr>
                                                     <th scope="row" class="fw-normal text-break">
-                                                        @timing.FileName
+                                                        @if (timing.Status == LocalAttachmentStatus.Downloaded && !string.IsNullOrEmpty(timing.LocalUrl))
+                                                        {
+                                                            <a href="@GetAttachmentViewUrl(timing.ContractId, timing.AttachmentIndex, timing.LocalUrl)" target="_blank">@timing.FileName</a>
+                                                        }
+                                                        else
+                                                        {
+                                                            @timing.FileName
+                                                        }
                                                         <div class="small text-muted text-nowrap">@timing.ContractId/@timing.AttachmentIndex · @(timing.Status?.ToString() ?? "Incomplete")</div>
                                                     </th>
-                                                    <td class="text-nowrap">@timing.CompletedAtUtc.ToString("MM-dd HH:mm:ss")</td>
+                                                    <td class="text-nowrap">@timing.CompletedAtUtc.ToString("HH:mm:ss")</td>
                                                     <td class="text-end">@(timing.DownloadMs?.ToString("F1") ?? "—")</td>
                                                     <td class="text-end">@(timing.UploadMs?.ToString("F1") ?? "—")</td>
                                                     <td class="text-end">@(timing.ExtractionMs?.ToString("F1") ?? "—")</td>
-                                                    <td class="text-end">@timing.TotalMs.ToString("F1")</td>
                                                 </tr>
                                             }
                                         </tbody>
@@ -1716,4 +1720,8 @@
 
         return $"{bytes / (1024.0 * 1024.0 * 1024.0):F2} GB";
     }
+
+    // PDFs open in a wrapper page so the tab shows the file name instead of the PDF's (often meaningless) embedded title.
+    private static string GetAttachmentViewUrl(long contractId, int attachmentIndex, string localUrl) =>
+        localUrl.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase) ? $"contracts/{contractId}/attachments/{attachmentIndex}" : localUrl;
 }

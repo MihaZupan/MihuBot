@@ -527,6 +527,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
         double? uploadMs = null;
         double? extractionMs = null;
         LocalAttachmentStatus? status = null;
+        string? localUrl = null;
 
         try
         {
@@ -584,6 +585,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
             }
 
             status = rec.Status;
+            localUrl = rec.LocalUrl;
             return rec;
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
@@ -595,14 +597,14 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
         }
         finally
         {
-            RecordTiming(source, queued.StartedTimestamp, status, queued.DownloadMs, queuedMs, uploadMs, extractionMs);
+            RecordTiming(source, queued.StartedTimestamp, status, queued.DownloadMs, queuedMs, uploadMs, extractionMs, localUrl);
         }
     }
 
-    private void RecordTiming(ContractAttachmentSource source, long started, LocalAttachmentStatus? status, double? downloadMs, double? queuedMs, double? uploadMs, double? extractionMs)
+    private void RecordTiming(ContractAttachmentSource source, long started, LocalAttachmentStatus? status, double? downloadMs, double? queuedMs, double? uploadMs, double? extractionMs, string? localUrl = null)
     {
         double totalMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-        var timing = new ContractAttachmentTiming(source.ContractId, source.AttachmentIndex, source.FileName, DateTimeOffset.UtcNow, status, downloadMs, uploadMs, extractionMs, totalMs);
+        var timing = new ContractAttachmentTiming(source.ContractId, source.AttachmentIndex, source.FileName, DateTimeOffset.UtcNow, status, downloadMs, uploadMs, extractionMs, totalMs, localUrl);
 
         lock (_recentAttachmentTimings)
         {

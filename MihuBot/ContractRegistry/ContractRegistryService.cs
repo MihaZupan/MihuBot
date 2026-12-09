@@ -126,9 +126,6 @@ public sealed class ContractRegistryService : BackgroundService
 
         return new ContractRegistryStatus
         {
-            TotalMonths = stats.TotalMonths,
-            ImportedMonths = stats.ImportedMonths,
-            CurrentMonths = stats.CurrentMonths,
             TotalRecords = stats.TotalRecords,
             DeletedUpstreamRecords = stats.DeletedUpstreamRecords,
             EmbeddedRecords = stats.EmbeddedRecords,
