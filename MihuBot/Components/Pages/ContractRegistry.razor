@@ -856,7 +856,6 @@
                         {
                             <div class="d-flex flex-wrap gap-2">
                                 <button type="button" class="btn btn-sm btn-primary" disabled="@(_status?.IsMetadataSyncRunning == true)" @onclick="TriggerMetadataSyncAsync">Sync metadata now</button>
-                                <button type="button" class="btn btn-sm btn-outline-primary" disabled="@(_status?.IsAttachmentSyncRunning == true)" @onclick="TriggerAttachmentSyncAsync">Sync subset attachments</button>
                                 @if (_confirmPrune)
                                 {
                                     <button type="button" class="btn btn-sm btn-warning" title="Deletes the archived files of contracts no longer matching any download rule. Files removed or deleted upstream are kept." @onclick="PruneAttachmentsAsync">Confirm prune</button>
@@ -1577,13 +1576,6 @@
     {
         bool started = await Registry.TriggerMetadataSyncAsync(CancellationToken.None);
         _noticeMessage = started ? "Metadata sync started in background." : "Metadata sync is already running or unsupported.";
-        await RefreshStatusAsync();
-    }
-
-    private async Task TriggerAttachmentSyncAsync()
-    {
-        bool started = Registry.TriggerAttachmentSync();
-        _noticeMessage = started ? "Subset attachment sync started in background." : "Attachment sync is already running.";
         await RefreshStatusAsync();
     }
 

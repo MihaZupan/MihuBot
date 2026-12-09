@@ -155,6 +155,9 @@ public sealed class ContractRegistrySyncService : BackgroundService
         {
             _isRunning = false;
             _syncLock.Release();
+
+            // Importing monthly dumps allocates a lot; return that memory instead of holding on to it until the next sync.
+            GC.Collect();
         }
     }
 

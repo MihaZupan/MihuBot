@@ -300,7 +300,6 @@ public sealed class ContractRegistryService
 
     public Task<bool> TriggerMetadataSyncAsync(CancellationToken cancellationToken) => _syncService.TriggerManualSyncAsync(cancellationToken);
 
-    public bool TriggerAttachmentSync() => _attachmentService.TriggerManualAttachmentSync();
 
     public Task<int> PruneUnmatchedAttachmentsAsync(CancellationToken cancellationToken) => _attachmentService.PruneUnmatchedAttachmentsAsync(cancellationToken);
 

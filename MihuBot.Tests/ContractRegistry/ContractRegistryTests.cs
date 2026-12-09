@@ -59,14 +59,14 @@ public sealed class ContractRegistryTests : IDisposable
     }
 
     [Fact]
-    public async Task DownloadAttachmentAsync_SpacesRequestsThreeSecondsApart()
+    public async Task DownloadAttachmentAsync_SpacesRequestsFiveSecondsApart()
     {
         var time = new FakeTimeProvider();
         using var client = new ContractRegistryOfficialClient(new RegistryResponseHandler(_ => new(HttpStatusCode.NotFound)), time);
         Assert.Equal(LocalAttachmentStatus.MissingUpstream, (await DownloadAttachmentAsync(client)).Status);
 
         Task<DownloadedAttachmentResult> next = DownloadAttachmentAsync(client);
-        time.Advance(TimeSpan.FromSeconds(2));
+        time.Advance(TimeSpan.FromSeconds(4));
         Assert.False(next.IsCompleted);
 
         time.Advance(TimeSpan.FromSeconds(1));
