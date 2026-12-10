@@ -19,28 +19,74 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
     private static readonly TimeSpan MetadataRequestInterval = TimeSpan.FromMilliseconds(210);
     private static readonly TimeSpan AttachmentRequestInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan DefaultAttachmentCooldown = TimeSpan.FromMinutes(5);
+    private const int ProxyFailureThreshold = 3;
+    private static readonly TimeSpan MinProxyFailureBackoff = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan MaxProxyFailureBackoff = TimeSpan.FromMinutes(30);
 
-    private readonly HttpClient _http;
+    // One client per configured proxy. Metadata requests always use the first one, while attachment
+    // downloads are rate limited separately for each proxy so that they can run in parallel.
+    private readonly HttpClient[] _clients;
     private readonly TimeProvider _timeProvider;
     private readonly long _startedAt;
     private readonly object _rateLock = new();
     private TimeSpan _nextMetadataRequest;
-    private TimeSpan _nextAttachmentRequest;
+    private readonly TimeSpan[] _nextAttachmentRequests;
+    private readonly int[] _consecutiveProxyFailures;
 
-    public ContractRegistryOfficialClient(string? proxyUrl = null)
-        : this(CreateHandler(proxyUrl), TimeProvider.System)
+    public int ProxyCount => _clients.Length;
+
+    /// <summary>Whether attachment downloads through the proxy can start soon, i.e. it isn't cooling down after throttling or repeated failures.</summary>
+    public bool IsProxyAvailable(int proxy)
+    {
+        lock (_rateLock)
+        {
+            return _nextAttachmentRequests[proxy] - _timeProvider.GetElapsedTime(_startedAt) <= AttachmentRequestInterval;
+        }
+    }
+
+    /// <summary>Whether several downloads through the proxy in a row failed to connect, so the latest failure is likely the proxy's fault rather than the file's.</summary>
+    public bool IsProxyFailing(int proxy)
+    {
+        lock (_rateLock)
+        {
+            return _consecutiveProxyFailures[proxy] > 1;
+        }
+    }
+
+    /// <param name="proxyUrls">Optional HTTP(S) proxy URLs, separated by <c>;</c> or <c>,</c>.</param>
+    public ContractRegistryOfficialClient(string? proxyUrls = null)
+        : this([.. ParseProxyUrls(proxyUrls).Select(CreateHandler)], TimeProvider.System)
     {
     }
 
     internal ContractRegistryOfficialClient(HttpMessageHandler handler, TimeProvider timeProvider)
+        : this([handler], timeProvider)
+    {
+    }
+
+    internal ContractRegistryOfficialClient(HttpMessageHandler[] handlers, TimeProvider timeProvider)
     {
         _timeProvider = timeProvider;
         _startedAt = timeProvider.GetTimestamp();
-        _http = new HttpClient(handler)
+        _nextAttachmentRequests = new TimeSpan[handlers.Length];
+        _consecutiveProxyFailures = new int[handlers.Length];
+        _clients = [.. handlers.Select(CreateClient)];
+    }
+
+    private static HttpClient CreateClient(HttpMessageHandler handler)
+    {
+        var http = new HttpClient(handler)
         {
             MaxResponseContentBufferSize = MaxIndexBytes,
         };
-        _http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+        return http;
+    }
+
+    private static string?[] ParseProxyUrls(string? proxyUrls)
+    {
+        string?[] urls = proxyUrls?.Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
+        return urls.Length == 0 ? [null] : urls;
     }
 
     private static HttpClientHandler CreateHandler(string? proxyUrl)
@@ -51,7 +97,7 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
             (!Uri.TryCreate(proxyUrl, UriKind.Absolute, out proxyUri) ||
             proxyUri.Scheme is not ("http" or "https")))
         {
-            throw new ArgumentException("ContractRegistry:ProxyUrl must be an absolute HTTP or HTTPS proxy URL.", nameof(proxyUrl));
+            throw new ArgumentException("ContractRegistry:ProxyUrl must contain absolute HTTP or HTTPS proxy URLs.", nameof(proxyUrl));
         }
 
         return new HttpClientHandler
@@ -71,9 +117,9 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
 
     public async Task<List<RegistryMonthManifest>> DownloadIndexAsync(CancellationToken cancellationToken)
     {
-        await WaitForRequestSlotAsync(attachment: false, cancellationToken);
+        await WaitForRequestSlotAsync(attachmentProxy: null, cancellationToken);
 
-        byte[] xml = await _http.GetByteArrayAsync(IndexUrl, cancellationToken);
+        byte[] xml = await _clients[0].GetByteArrayAsync(IndexUrl, cancellationToken);
         return ParseIndexXml(xml);
     }
 
@@ -169,16 +215,16 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
             throw new InvalidDataException($"Disallowed metadata URL: {manifest.Url}");
         }
 
-        await WaitForRequestSlotAsync(attachment: false, cancellationToken);
+        await WaitForRequestSlotAsync(attachmentProxy: null, cancellationToken);
 
-        using HttpResponseMessage response = await _http.GetAsync(manifest.Url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        using HttpResponseMessage response = await _clients[0].GetAsync(manifest.Url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         response.EnsureSuccessStatusCode();
 
         using IncrementalHash hasher = manifest.HashAlgorithm == "sha1"
             ? IncrementalHash.CreateHash(HashAlgorithmName.SHA1)
             : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
-        long totalRead = await CopyDownloadAsync(response.Content, destinationPath, manifest.ExpectedBytes, hasher, cancellationToken);
+        long totalRead = await CopyDownloadAsync(attachmentProxy: null, response.Content, destinationPath, manifest.ExpectedBytes, hasher, cancellationToken);
 
         if (totalRead > manifest.ExpectedBytes)
         {
@@ -235,16 +281,54 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
     }
 
     /// <summary>Downloads an attachment, verifying it against the hash declared in the metadata when it uses a known algorithm.</summary>
-    public async Task<DownloadedAttachmentResult> DownloadAttachmentAsync(string upstreamUrl, string? hashAlgorithm, string? expectedHash, string tempFilePath, long maxBytes, CancellationToken cancellationToken)
+    public async Task<DownloadedAttachmentResult> DownloadAttachmentAsync(int proxy, string upstreamUrl, string? hashAlgorithm, string? expectedHash, string tempFilePath, long maxBytes, CancellationToken cancellationToken)
     {
         if (!IsAllowedAttachmentUrl(upstreamUrl))
         {
             return new DownloadedAttachmentResult(LocalAttachmentStatus.FailedPermanently, 0, null, $"Disallowed attachment URL: {upstreamUrl}");
         }
 
-        await WaitForRequestSlotAsync(attachment: true, cancellationToken);
+        await WaitForRequestSlotAsync(proxy, cancellationToken);
 
-        using HttpResponseMessage response = await _http.GetAsync(upstreamUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        DownloadedAttachmentResult result = await DownloadAttachmentCoreAsync(proxy, upstreamUrl, hashAlgorithm, expectedHash, tempFilePath, maxBytes, cancellationToken);
+        RecordProxyResult(proxy, success: true);
+        return result;
+    }
+
+    // Connection, tunnel and timeout failures, as opposed to error responses from the registry.
+    private static bool IsTransportFailure(Exception ex, CancellationToken cancellationToken) =>
+        (ex is HttpRequestException or IOException or OperationCanceledException) && !cancellationToken.IsCancellationRequested;
+
+    private void RecordProxyResult(int proxy, bool success)
+    {
+        lock (_rateLock)
+        {
+            if (success)
+            {
+                _consecutiveProxyFailures[proxy] = 0;
+                return;
+            }
+
+            int failures = ++_consecutiveProxyFailures[proxy];
+
+            if (failures < ProxyFailureThreshold)
+            {
+                return;
+            }
+
+            TimeSpan backoff = MinProxyFailureBackoff * (1 << Math.Min(failures - ProxyFailureThreshold, 5));
+            TimeSpan resumeAt = _timeProvider.GetElapsedTime(_startedAt) + (backoff < MaxProxyFailureBackoff ? backoff : MaxProxyFailureBackoff);
+
+            if (resumeAt > _nextAttachmentRequests[proxy])
+            {
+                _nextAttachmentRequests[proxy] = resumeAt;
+            }
+        }
+    }
+
+    private async Task<DownloadedAttachmentResult> DownloadAttachmentCoreAsync(int proxy, string upstreamUrl, string? hashAlgorithm, string? expectedHash, string tempFilePath, long maxBytes, CancellationToken cancellationToken)
+    {
+        using HttpResponseMessage response = await GetAttachmentResponseAsync(proxy, upstreamUrl, cancellationToken);
 
         if (response.StatusCode == HttpStatusCode.TooManyRequests)
         {
@@ -255,9 +339,9 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
             {
                 TimeSpan resumeAt = _timeProvider.GetElapsedTime(_startedAt) + cooldown;
 
-                if (resumeAt > _nextAttachmentRequest)
+                if (resumeAt > _nextAttachmentRequests[proxy])
                 {
-                    _nextAttachmentRequest = resumeAt;
+                    _nextAttachmentRequests[proxy] = resumeAt;
                 }
             }
 
@@ -285,7 +369,7 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
         string? contentType = response.Content.Headers.ContentType?.MediaType;
 
         using IncrementalHash? hasher = TryGetHashAlgorithm(hashAlgorithm) is { } algorithm && !string.IsNullOrEmpty(expectedHash) ? IncrementalHash.CreateHash(algorithm) : null;
-        long totalRead = await CopyDownloadAsync(response.Content, tempFilePath, maxBytes, hasher, cancellationToken);
+        long totalRead = await CopyDownloadAsync(proxy, response.Content, tempFilePath, maxBytes, hasher, cancellationToken);
 
         if (totalRead > maxBytes)
         {
@@ -301,7 +385,20 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
         return new DownloadedAttachmentResult(LocalAttachmentStatus.Downloaded, totalRead, contentType, null);
     }
 
-    private static async Task<long> CopyDownloadAsync(HttpContent content, string destinationPath, long maxBytes, IncrementalHash? hasher, CancellationToken cancellationToken)
+    private async Task<HttpResponseMessage> GetAttachmentResponseAsync(int proxy, string upstreamUrl, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await _clients[proxy].GetAsync(upstreamUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        }
+        catch (Exception ex) when (IsTransportFailure(ex, cancellationToken))
+        {
+            RecordProxyResult(proxy, success: false);
+            throw;
+        }
+    }
+
+    private async Task<long> CopyDownloadAsync(int? attachmentProxy, HttpContent content, string destinationPath, long maxBytes, IncrementalHash? hasher, CancellationToken cancellationToken)
     {
         await using Stream network = await content.ReadAsStreamAsync(cancellationToken);
         await using FileStream output = new(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true);
@@ -313,7 +410,18 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
         while (true)
         {
             idleCts.CancelAfter(TimeSpan.FromSeconds(45));
-            int read = await network.ReadAsync(buffer, idleCts.Token);
+            int read;
+
+            // Only network failures count against the proxy, not local file errors.
+            try
+            {
+                read = await network.ReadAsync(buffer, idleCts.Token);
+            }
+            catch (Exception ex) when (attachmentProxy is int proxy && IsTransportFailure(ex, cancellationToken))
+            {
+                RecordProxyResult(proxy, success: false);
+                throw;
+            }
 
             if (read == 0)
             {
@@ -343,7 +451,7 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
         _ => null,
     };
 
-    private async Task WaitForRequestSlotAsync(bool attachment, CancellationToken cancellationToken)
+    private async Task WaitForRequestSlotAsync(int? attachmentProxy, CancellationToken cancellationToken)
     {
         while (true)
         {
@@ -352,13 +460,13 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
 
             lock (_rateLock)
             {
-                ref TimeSpan nextRequest = ref (attachment ? ref _nextAttachmentRequest : ref _nextMetadataRequest);
+                ref TimeSpan nextRequest = ref (attachmentProxy is int proxy ? ref _nextAttachmentRequests[proxy] : ref _nextMetadataRequest);
                 TimeSpan now = _timeProvider.GetElapsedTime(_startedAt);
                 delay = nextRequest - now;
 
                 if (delay <= TimeSpan.Zero)
                 {
-                    nextRequest = now + (attachment ? AttachmentRequestInterval : MetadataRequestInterval);
+                    nextRequest = now + (attachmentProxy is null ? MetadataRequestInterval : AttachmentRequestInterval);
                     return;
                 }
             }
@@ -370,7 +478,10 @@ public sealed partial class ContractRegistryOfficialClient : IDisposable
 
     public void Dispose()
     {
-        _http.Dispose();
+        foreach (HttpClient http in _clients)
+        {
+            http.Dispose();
+        }
     }
 
     [GeneratedRegex(@"^https://data\.smlouvy\.gov\.cz/(index|dump_\d{4}_\d{2})\.xml$", RegexOptions.CultureInvariant)]

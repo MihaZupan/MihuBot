@@ -117,8 +117,47 @@ public sealed class ContractRegistryTests : IDisposable
         Assert.Equal(LocalAttachmentStatus.MissingUpstream, (await next.WaitAsync(TimeSpan.FromSeconds(5))).Status);
     }
 
-    private static Task<DownloadedAttachmentResult> DownloadAttachmentAsync(ContractRegistryOfficialClient client) =>
-        client.DownloadAttachmentAsync("https://smlouvy.gov.cz/smlouva/soubor/12345/doc.pdf", null, null, "", 1024, CancellationToken.None);
+    [Fact]
+    public async Task DownloadAttachmentAsync_RateLimitsEachProxySeparately()
+    {
+        var time = new FakeTimeProvider();
+        using var client = new ContractRegistryOfficialClient([new RegistryResponseHandler(_ => new(HttpStatusCode.NotFound)), new RegistryResponseHandler(_ => new(HttpStatusCode.NotFound))], time);
+        Assert.Equal(2, client.ProxyCount);
+        Assert.Equal(LocalAttachmentStatus.MissingUpstream, (await DownloadAttachmentAsync(client, proxy: 0)).Status);
+        Assert.Equal(LocalAttachmentStatus.MissingUpstream, (await DownloadAttachmentAsync(client, proxy: 1).WaitAsync(TimeSpan.FromSeconds(5))).Status);
+
+        Task<DownloadedAttachmentResult> next = DownloadAttachmentAsync(client, proxy: 1);
+        time.Advance(TimeSpan.FromSeconds(4));
+        Assert.False(next.IsCompleted);
+
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(LocalAttachmentStatus.MissingUpstream, (await next.WaitAsync(TimeSpan.FromSeconds(5))).Status);
+    }
+
+    [Fact]
+    public async Task DownloadAttachmentAsync_BacksOffProxyAfterRepeatedFailures()
+    {
+        var time = new FakeTimeProvider();
+        using var client = new ContractRegistryOfficialClient([new RegistryResponseHandler(_ => throw new HttpRequestException("Proxy down")), new RegistryResponseHandler(_ => new(HttpStatusCode.NotFound))], time);
+
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.True(client.IsProxyAvailable(0));
+            Assert.Equal(i > 1, client.IsProxyFailing(0));
+            Task<DownloadedAttachmentResult> download = DownloadAttachmentAsync(client, proxy: 0);
+            time.Advance(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAsync<HttpRequestException>(async () => await download.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+
+        Assert.False(client.IsProxyAvailable(0));
+        Assert.True(client.IsProxyAvailable(1));
+
+        time.Advance(TimeSpan.FromMinutes(1));
+        Assert.True(client.IsProxyAvailable(0));
+    }
+
+    private static Task<DownloadedAttachmentResult> DownloadAttachmentAsync(ContractRegistryOfficialClient client, int proxy = 0) =>
+        client.DownloadAttachmentAsync(proxy, "https://smlouvy.gov.cz/smlouva/soubor/12345/doc.pdf", null, null, "", 1024, CancellationToken.None);
 
     private sealed class RegistryResponseHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
     {

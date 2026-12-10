@@ -47,7 +47,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
     private static readonly TimeSpan SyncInterval = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan RetryInterval = TimeSpan.FromMinutes(10);
 
-    private readonly Channel<QueuedAttachment> _processingQueue = Channel.CreateBounded<QueuedAttachment>(new BoundedChannelOptions(MaxQueuedDownloads) { SingleWriter = true });
+    private readonly Channel<QueuedAttachment> _processingQueue = Channel.CreateBounded<QueuedAttachment>(MaxQueuedDownloads);
     private readonly Queue<ContractAttachmentTiming> _recentAttachmentTimings = new(RecentAttachmentTimingLimit);
 
     // Entries are only removed from the backlog once all of their attachments are processed.
@@ -56,13 +56,14 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
 
     private volatile bool _isDownloading;
     private volatile string? _syncProgress;
+    private readonly string?[] _proxyProgress;
     private volatile string? _lastSyncError;
     private int _queuedOrProcessing;
     private long? _lastRetryTimestamp;
     private int _archivedSinceStartup;
 
     public bool IsSyncRunning => _isDownloading || Volatile.Read(ref _queuedOrProcessing) > 0;
-    public string? SyncProgress => _syncProgress is null ? null : $"{_syncProgress} ({Volatile.Read(ref _archivedSinceStartup):N0} archived since startup, {Volatile.Read(ref _queuedOrProcessing)} queued or processing)";
+    public string? SyncProgress => _syncProgress is not string progress ? null : $"{GetProgressText(progress)} ({Volatile.Read(ref _archivedSinceStartup):N0} archived since startup, {Volatile.Read(ref _queuedOrProcessing)} queued or processing)";
     public string? LastSyncError => _lastSyncError;
 
     public ContractRegistryAttachmentService(ContractRegistryStore store, ContractRegistryRetentionStore retentionStore, ContractRegistryOfficialClient officialClient, StorageService storage, ServiceConfiguration serviceConfiguration, ILogger<ContractRegistryAttachmentService> logger, Logger botLogger, AttachmentTextExtractionPipeline? extractionPipeline = null)
@@ -70,6 +71,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
         _store = store;
         _retentionStore = retentionStore;
         _officialClient = officialClient;
+        _proxyProgress = new string?[officialClient.ProxyCount];
         _storage = storage;
         _serviceConfiguration = serviceConfiguration;
         _extractionPipeline = extractionPipeline;
@@ -142,7 +144,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
 
         try
         {
-            while (!_serviceConfiguration.PauseContractRegistryAttachmentSync)
+            while (!_serviceConfiguration.PauseContractRegistryAttachmentSync && AnyProxyAvailable())
             {
                 if (_lastRetryTimestamp is not long lastRetry || Stopwatch.GetElapsedTime(lastRetry) >= RetryInterval)
                 {
@@ -162,53 +164,17 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
 
                 IReadOnlyList<ContractSyncItem> items = await _store.GetContractsForSyncAsync([.. backlog.Select(b => b.ContractId)], cancellationToken);
                 Dictionary<long, ContractSyncItem> itemsById = items.ToDictionary(i => i.Summary.Id);
-                DateTimeOffset now = DateTimeOffset.UtcNow;
 
-                foreach (CrBacklogEntry entry in backlog)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-
-                    if (_serviceConfiguration.PauseContractRegistryAttachmentSync)
-                    {
-                        break;
-                    }
-
-                    var pending = new PendingBacklogEntry(entry);
-                    _pendingEntries[entry.ContractId] = pending;
-                    bool success = false;
-
-                    try
-                    {
-                        if (itemsById.TryGetValue(entry.ContractId, out ContractSyncItem? item) &&
-                            rules.Where(r => RetentionRuleMatcher.Matches(r, item.Summary, item.Parties)).Max(r => r.MaxAttachmentSizeBytes ?? (long?)DefaultMaxAttachmentBytes) is long maxBytes)
-                        {
-                            // Files removed upstream can't be downloaded anymore; any copy archived before then is kept.
-                            foreach (ContractSyncAttachment attachment in item.Attachments.Where(a => !a.RemovedUpstream))
-                            {
-                                if (!AttachmentRetryPolicy.IsEligible(attachment.Status, attachment.NextAttemptAt, attachment.LocalSizeBytes, maxBytes, entry.Force, now))
-                                {
-                                    continue;
-                                }
-
-                                _syncProgress = $"Downloading '{attachment.Source.FileName}'";
-
-                                if (await DownloadAttachmentAsync(attachment.Source, maxBytes, pending, cancellationToken) is { } queued)
-                                {
-                                    await EnqueueAsync(queued, cancellationToken);
-                                }
-                            }
-                        }
-
-                        success = true;
-                    }
-                    finally
-                    {
-                        await ReleaseAsync(pending, success, cancellationToken);
-                    }
-                }
+                // Each proxy has its own rate limit, so each gets a worker that takes contracts from the shared batch.
+                var entries = new ConcurrentQueue<CrBacklogEntry>(backlog);
+                _syncProgress = "Downloading";
+                await Task.WhenAll(Enumerable.Range(0, _officialClient.ProxyCount).Select(proxy => DownloadEntriesAsync(proxy, entries, itemsById, rules, cancellationToken)));
             }
 
-            _syncProgress = _serviceConfiguration.PauseContractRegistryAttachmentSync ? "Paused" : "Waiting for new work";
+            _syncProgress =
+                _serviceConfiguration.PauseContractRegistryAttachmentSync ? "Paused" :
+                !AnyProxyAvailable() ? "Backing off after throttled or failed downloads" :
+                "Waiting for new work";
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -220,6 +186,101 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
             _isDownloading = false;
         }
     }
+
+    private async Task DownloadEntriesAsync(int proxy, ConcurrentQueue<CrBacklogEntry> entries, Dictionary<long, ContractSyncItem> itemsById, List<RetentionRule> rules, CancellationToken cancellationToken)
+    {
+        try
+        {
+            // A proxy that is throttled or failing stops taking contracts, leaving them to the others.
+            while (!_serviceConfiguration.PauseContractRegistryAttachmentSync && _officialClient.IsProxyAvailable(proxy) && entries.TryDequeue(out CrBacklogEntry? entry))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var pending = new PendingBacklogEntry(entry);
+                _pendingEntries[entry.ContractId] = pending;
+                bool success = false;
+
+                try
+                {
+                    if (itemsById.TryGetValue(entry.ContractId, out ContractSyncItem? item) &&
+                        rules.Where(r => RetentionRuleMatcher.Matches(r, item.Summary, item.Parties)).Max(r => r.MaxAttachmentSizeBytes ?? (long?)DefaultMaxAttachmentBytes) is long maxBytes)
+                    {
+                        bool interrupted = false;
+
+                        // Files removed upstream can't be downloaded anymore; any copy archived before then is kept.
+                        foreach (ContractSyncAttachment attachment in item.Attachments.Where(a => !a.RemovedUpstream))
+                        {
+                            if (!AttachmentRetryPolicy.IsEligible(attachment.Status, attachment.NextAttemptAt, attachment.LocalSizeBytes, maxBytes, entry.Force, DateTimeOffset.UtcNow))
+                            {
+                                continue;
+                            }
+
+                            if (!_officialClient.IsProxyAvailable(proxy))
+                            {
+                                interrupted = true;
+                                break;
+                            }
+
+                            SetProxyProgress(proxy, $"Downloading '{attachment.Source.FileName}'");
+
+                            if (await DownloadAttachmentAsync(proxy, attachment.Source, maxBytes, pending, cancellationToken) is { } queued)
+                            {
+                                await EnqueueAsync(proxy, queued, cancellationToken);
+                            }
+                            else if (_officialClient.IsProxyFailing(proxy))
+                            {
+                                // The attachment wasn't marked as failed, so it has to be retried later, possibly through another proxy.
+                                interrupted = true;
+                                break;
+                            }
+                        }
+
+                        // Keep the entry in the backlog, so the remaining attachments are downloaded later.
+                        pending.Interrupted = interrupted;
+                    }
+
+                    success = true;
+                }
+                finally
+                {
+                    await ReleaseAsync(pending, success, cancellationToken);
+                }
+            }
+        }
+        finally
+        {
+            _proxyProgress[proxy] = null;
+        }
+    }
+
+    private void SetProxyProgress(int proxy, string progress) =>
+        _proxyProgress[proxy] = _proxyProgress.Length > 1 ? $"Proxy {proxy + 1}: {progress}" : progress;
+
+    private string GetProgressText(string progress)
+    {
+        List<string> parts = [.. _proxyProgress.OfType<string>()];
+
+        if (parts.Count == 0)
+        {
+            parts.Add(progress);
+        }
+
+        if (_proxyProgress.Length > 1)
+        {
+            for (int proxy = 0; proxy < _proxyProgress.Length; proxy++)
+            {
+                if (_proxyProgress[proxy] is null && !_officialClient.IsProxyAvailable(proxy))
+                {
+                    parts.Add($"Proxy {proxy + 1}: Backing off");
+                }
+            }
+        }
+
+        return string.Join("; ", parts);
+    }
+
+    private bool AnyProxyAvailable() =>
+        Enumerable.Range(0, _officialClient.ProxyCount).Any(_officialClient.IsProxyAvailable);
 
     private async Task RetryFailedAsync(CancellationToken cancellationToken)
     {
@@ -238,7 +299,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
         _lastRetryTimestamp = Stopwatch.GetTimestamp();
     }
 
-    private async Task EnqueueAsync(QueuedAttachment queued, CancellationToken cancellationToken)
+    private async Task EnqueueAsync(int proxy, QueuedAttachment queued, CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref queued.Owner.Remaining);
         Interlocked.Increment(ref _queuedOrProcessing);
@@ -250,7 +311,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
 
         try
         {
-            _syncProgress = "Waiting for processing capacity";
+            SetProxyProgress(proxy, "Waiting for processing capacity");
             await _processingQueue.Writer.WriteAsync(queued, cancellationToken);
         }
         catch
@@ -305,6 +366,13 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
 
         if (Interlocked.Decrement(ref pending.Remaining) != 0 || pending.Failed)
         {
+            return;
+        }
+
+        if (pending.Interrupted)
+        {
+            // Leave the entry in the backlog, but let the next batch pick it up again (e.g. through another proxy).
+            _pendingEntries.TryRemove(new KeyValuePair<long, PendingBacklogEntry>(pending.Entry.ContractId, pending));
             return;
         }
 
@@ -460,7 +528,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
         }
     }
 
-    private async Task<QueuedAttachment?> DownloadAttachmentAsync(ContractAttachmentSource source, long maxBytes, PendingBacklogEntry owner, CancellationToken cancellationToken)
+    private async Task<QueuedAttachment?> DownloadAttachmentAsync(int proxy, ContractAttachmentSource source, long maxBytes, PendingBacklogEntry owner, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(source.UpstreamUrl))
         {
@@ -476,7 +544,7 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
 
         try
         {
-            DownloadedAttachmentResult download = await _officialClient.DownloadAttachmentAsync(source.UpstreamUrl, source.HashAlgorithm, source.HashValue, tempFile.Path, maxBytes, cancellationToken);
+            DownloadedAttachmentResult download = await _officialClient.DownloadAttachmentAsync(proxy, source.UpstreamUrl, source.HashAlgorithm, source.HashValue, tempFile.Path, maxBytes, cancellationToken);
             downloadMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
 
             if (download.Status == LocalAttachmentStatus.Downloaded)
@@ -504,6 +572,17 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
+            if (_officialClient.IsProxyFailing(proxy))
+            {
+                // Likely the proxy's fault rather than the file's, so don't use up the attachment's retries.
+                if (!_officialClient.IsProxyAvailable(proxy))
+                {
+                    _logger.LogWarning(ex, "ContractRegistry attachment downloads through proxy {Proxy} are backing off after repeated failures", proxy + 1);
+                }
+
+                return null;
+            }
+
             status = LocalAttachmentStatus.Failed;
             var failed = new LocalAttachmentRecord(source.ContractId, source.AttachmentIndex, source.FileName, LocalAttachmentStatus.Failed, null, null, null, null, null, ex.GetFullMessage());
             await _store.SaveLocalAttachmentStateAsync(failed, source, cancellationToken);
@@ -630,6 +709,9 @@ public sealed class ContractRegistryAttachmentService : BackgroundService
         public int Remaining = 1;
 
         public volatile bool Failed;
+
+        // Set when downloading stopped early, leaving some attachments for a later attempt.
+        public volatile bool Interrupted;
     }
 
     private sealed record QueuedAttachment(ContractAttachmentSource Source, PendingBacklogEntry Owner, TempFile TempFile, DownloadedAttachmentResult Download, long StartedTimestamp, long QueuedTimestamp, double DownloadMs) : IDisposable
