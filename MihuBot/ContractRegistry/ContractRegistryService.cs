@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Extensions.Caching.Hybrid;
 using Microsoft.Extensions.Logging;
 using MihuBot.ContractRegistry.Extraction;
@@ -22,7 +23,14 @@ public sealed class ContractRegistryService : BackgroundService
         LocalCacheExpiration = TimeSpan.FromMinutes(5),
     };
 
+    private static readonly JsonSerializerOptions s_searchLogJsonOptions = new()
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Converters = { new JsonStringEnumConverter() },
+    };
+
     private static readonly TimeSpan StatsRefreshInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan StatsIdleRefreshInterval = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan StatsViewerTimeout = TimeSpan.FromMinutes(1);
 
     private readonly ContractRegistryStore _store;
@@ -56,7 +64,7 @@ public sealed class ContractRegistryService : BackgroundService
 
     /// <summary>
     /// Returns the latest database/Qdrant stats snapshot combined with live in-memory progress, or null before the first snapshot.
-    /// Calling this marks the stats as being viewed, which keeps the background refresh running.
+    /// Calling this marks the stats as being viewed, which keeps them refreshed more often.
     /// </summary>
     public ContractRegistryStatus? GetStatus()
     {
@@ -92,13 +100,11 @@ public sealed class ContractRegistryService : BackgroundService
                 long now = Environment.TickCount64;
                 long lastRequest = Volatile.Read(ref _lastStatusRequestTicks);
 
-                // The stats queries aren't cheap, so only keep them fresh while someone is looking at them.
-                if (lastRequest == 0 || now - lastRequest > (long)StatsViewerTimeout.TotalMilliseconds)
-                {
-                    continue;
-                }
+                // The stats queries aren't cheap, so only refresh them frequently while someone is looking at them.
+                bool beingViewed = lastRequest != 0 && now - lastRequest <= (long)StatsViewerTimeout.TotalMilliseconds;
+                TimeSpan interval = beingViewed ? StatsRefreshInterval : StatsIdleRefreshInterval;
 
-                if (lastRefreshTicks is long last && now - last < (long)StatsRefreshInterval.TotalMilliseconds)
+                if (lastRefreshTicks is long last && now - last < (long)interval.TotalMilliseconds)
                 {
                     continue;
                 }
@@ -144,6 +150,8 @@ public sealed class ContractRegistryService : BackgroundService
     {
         ArgumentNullException.ThrowIfNull(request);
 
+        _logger.LogInformation("ContractRegistry search: {Request}", JsonSerializer.Serialize(request, s_searchLogJsonOptions));
+
         // Keyword searches over the full registry can take seconds; reuse recent results for reloads and back navigation.
         return await _cache.GetOrCreateAsync(
             $"{nameof(ContractRegistryService)}/{nameof(SearchAsync)}/{JsonSerializer.Serialize(request).GetUtf8Sha3_512HashBase64Url()}",
@@ -157,6 +165,8 @@ public sealed class ContractRegistryService : BackgroundService
     public Task<ContractSearchResponse> ExplainSearchAsync(ContractSearchRequest request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
+
+        _logger.LogInformation("ContractRegistry search explain: {Request}", JsonSerializer.Serialize(request, s_searchLogJsonOptions));
 
         RetentionRule? filterRule = !string.IsNullOrWhiteSpace(request.RuleId)
             ? _retentionStore.GetRules().FirstOrDefault(r => string.Equals(r.Id, request.RuleId, StringComparison.Ordinal))
