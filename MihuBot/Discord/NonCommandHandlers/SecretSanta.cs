@@ -30,6 +30,8 @@ public sealed class SecretSanta : NonCommandHandler
         try
         {
             if (message.Channel is IDMChannel &&
+                !message.Author.IsBot &&
+                message.Author.Id != _discord.CurrentUser.Id &&
                 _configuration.TryGet(null, "SecretSantaRole", out string roleIdString) &&
                 ulong.TryParse(roleIdString, out ulong roleId) &&
                 _configuration.TryGet(null, "SecretSantaChannel", out string channelIdString) &&
