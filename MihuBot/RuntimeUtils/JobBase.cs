@@ -9,6 +9,7 @@ using Azure.ResourceManager.Network;
 using Azure.ResourceManager.Resources;
 using Azure.ResourceManager.Resources.Deployments;
 using Azure.ResourceManager.Resources.Deployments.Models;
+using Azure.Storage.Sas;
 using Microsoft.DotNet.Helix.Client;
 using Microsoft.DotNet.Helix.Client.Models;
 using MihuBot.Configuration;
@@ -156,8 +157,15 @@ public abstract class JobBase
         Uri sasUri = new Uri(Parent.RunnerPersistentStorage.GetContainerUrl(MaxJobDuration, writeAccess: false));
         Metadata.Add("PersistentStateSasUri", sasUri.AbsoluteUri);
 
-        // Writable storage for build caches shared between runners (e.g. the runner's CMakeCache helper).
-        Metadata.Add("RunnerCacheSasUri", Parent.RunnerCacheStorage.GetContainerUrl(MaxJobDuration, writeAccess: true));
+        // Writable storage for build caches shared between runners (see the runner's BuildCache helper).
+        if (Parent.RunnerCacheBlobContainerClient is { } runnerCacheContainer)
+        {
+            Uri runnerCacheSasUri = runnerCacheContainer.GenerateSasUri(
+                BlobContainerSasPermissions.Read | BlobContainerSasPermissions.Write | BlobContainerSasPermissions.Create,
+                DateTimeOffset.UtcNow.Add(MaxJobDuration));
+
+            Metadata.Add("RunnerCacheSasUri", runnerCacheSasUri.AbsoluteUri);
+        }
 
         ShouldDeleteVM = GetConfigFlag("ShouldDeleteVM", true);
         SuppressTrackingIssue = IsFromAdmin && CustomArguments.Contains("-noTrackingIssue", StringComparison.OrdinalIgnoreCase);
