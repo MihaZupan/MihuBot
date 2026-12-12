@@ -237,10 +237,12 @@ public sealed partial class RuntimeUtilsService : IHostedService
     public StorageClient LogsStorage => _logsStorage.Value;
     public StorageClient ArtifactsStorage => _artifactsStorage.Value;
     public StorageClient RunnerPersistentStorage => _runnerPersistentStorage.Value;
+    public StorageClient RunnerCacheStorage => _runnerCacheStorage.Value;
 
     private readonly Lazy<StorageClient> _logsStorage;
     private readonly Lazy<StorageClient> _artifactsStorage;
     private readonly Lazy<StorageClient> _runnerPersistentStorage;
+    private readonly Lazy<StorageClient> _runnerCacheStorage;
 
     /// <summary>Null when AzureStorage isn't configured.</summary>
     public readonly BlobContainerClient FuzzCoverageBlobContainerClient;
@@ -276,6 +278,7 @@ public sealed partial class RuntimeUtilsService : IHostedService
         _logsStorage = new Lazy<StorageClient>(() => CreateStorageClient(storage, http, "runtimeutils-logs", owner: "runtime-utils", isPublic: true, TimeSpan.FromDays(365 * 2)));
         _artifactsStorage = new Lazy<StorageClient>(() => CreateStorageClient(storage, http, "artifacts", owner: "runtime-utils", isPublic: true, TimeSpan.FromDays(60)));
         _runnerPersistentStorage = new Lazy<StorageClient>(() => CreateStorageClient(storage, http, "runner-persistent", owner: "runtime-utils", isPublic: false, TimeSpan.FromDays(90)));
+        _runnerCacheStorage = new Lazy<StorageClient>(() => CreateStorageClient(storage, http, "runner-cache", owner: "runtime-utils", isPublic: false, TimeSpan.FromDays(90)));
 
         if (configuration.IsConfigured(OptionalFeatures.AzureStorageRuntimeUtils))
         {

@@ -156,6 +156,9 @@ public abstract class JobBase
         Uri sasUri = new Uri(Parent.RunnerPersistentStorage.GetContainerUrl(MaxJobDuration, writeAccess: false));
         Metadata.Add("PersistentStateSasUri", sasUri.AbsoluteUri);
 
+        // Writable storage for build caches shared between runners (e.g. the runner's CMakeCache helper).
+        Metadata.Add("RunnerCacheSasUri", Parent.RunnerCacheStorage.GetContainerUrl(MaxJobDuration, writeAccess: true));
+
         ShouldDeleteVM = GetConfigFlag("ShouldDeleteVM", true);
         SuppressTrackingIssue = IsFromAdmin && CustomArguments.Contains("-noTrackingIssue", StringComparison.OrdinalIgnoreCase);
 
