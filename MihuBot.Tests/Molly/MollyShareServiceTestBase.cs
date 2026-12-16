@@ -22,11 +22,7 @@ public abstract class MollyShareServiceTestBase : IClassFixture<MollyServiceFixt
     {
         _fixture = fixture;
 
-        IConfiguration configuration = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["Molly:DatabaseKey"] = MollyTestKeys.DatabaseKey })
-            .Build();
-
-        _shares = new MollyShareService(fixture.DbFactory, NullLogger<MollyShareService>.Instance, fixture.Service, _protector, configuration);
+        _shares = new MollyShareService(fixture.DbFactory, NullLogger<MollyShareService>.Instance, fixture.Service, _protector, new MollyDatabaseKeys(MollyTestKeys.DatabaseKeyBytes));
         _client = new MollyShareTestClient(_shares, _protector);
     }
 

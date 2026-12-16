@@ -17,7 +17,7 @@ public enum MollyShareState
 
 /// <summary>
 /// A protected file share (Sharing/README.md). Parties are stored as keyed party hashes and every other field
-/// is encrypted under the entry's at-rest key (<see cref="MollyShareCrypto.EncryptAtRest"/>). The large
+/// is encrypted at rest, bound to its entry and field (<see cref="MollyShareCrypto.EncryptAtRest"/>). The large
 /// objects live in their own columns, so listing entries never has to load or decrypt them.
 /// </summary>
 [Table("mollyShareEntries")]
@@ -90,7 +90,7 @@ public sealed class MollyShareTrusteeDbEntry
     /// <summary>T ACI || T KEY || KEY_SHARE_T_SEALED || trustee-sealed signature.</summary>
     public byte[] EncryptedSlot { get; set; } = [];
 
-    /// <summary>The trustee's 32-byte share, erased once released.</summary>
+    /// <summary>The trustee's 64-byte share, erased once released.</summary>
     public byte[]? EncryptedShare { get; set; }
 
     /// <summary>SHA-512(SHARE_T_SENC) || approval signature, kept for A.</summary>

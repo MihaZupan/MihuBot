@@ -66,7 +66,7 @@ public static class MollyShareTestEncoding
         [1, .. share, .. entry, .. aci, .. key, (byte)index, (byte)threshold, (byte)count];
 
     public static byte[] Slot(byte[] aci, byte[] key, int index, byte[] sealedValue, byte[] signature) =>
-        [.. aci, .. key, (byte)index, .. U16(sealedValue.Length), .. sealedValue, .. new byte[1536 - sealedValue.Length], .. signature];
+        [.. aci, .. key, (byte)index, .. U16(sealedValue.Length), .. sealedValue, .. new byte[1520 - sealedValue.Length], .. signature];
 
     public static byte[] Manifest(byte[] entry, int threshold, IReadOnlyList<byte[]> slots)
     {
@@ -77,7 +77,7 @@ public static class MollyShareTestEncoding
             manifest.AddRange(slot);
         }
 
-        manifest.AddRange(new byte[(32 - slots.Count) * 1652]);
+        manifest.AddRange(new byte[(32 - slots.Count) * 1636]);
         return [.. manifest];
     }
 
@@ -137,12 +137,12 @@ public sealed class MollyTestShare
 
     public byte[] Skey { get; private set; } = [];
     public byte[] SharedSecret { get; private set; } = [];
-    public byte[] DataKey { get; } = RandomNumberGenerator.GetBytes(32);
+    public byte[] DataKey { get; } = RandomNumberGenerator.GetBytes(MollyShareCrypto.KeyLength);
     public byte[] FileContent { get; } = Encoding.UTF8.GetBytes("protected note");
 
     public byte[] Descriptor { get; private set; } = [];
     public byte[] GrantSignature { get; private set; } = [];
-    public byte[] DataKeySealed { get; } = RandomNumberGenerator.GetBytes(81);
+    public byte[] DataKeySealed { get; } = RandomNumberGenerator.GetBytes(113);
     public byte[] MetadataSealed { get; } = RandomNumberGenerator.GetBytes(4145);
     public byte[] EncryptedFile { get; }
     public byte[] RosterSealed { get; private set; } = [];
@@ -178,12 +178,12 @@ public sealed class MollyTestShare
     /// <summary>A fresh SKEY, SHARED_SECRET, shares and roster for the current trustees, and the descriptor committing to them.</summary>
     private void BuildRoster(bool corruptSharedSecret, Func<int, byte[], byte[]>? shareTOverride, bool wrongDataKeySealed)
     {
-        Skey = RandomNumberGenerator.GetBytes(32);
-        SharedSecret = RandomNumberGenerator.GetBytes(32);
+        Skey = RandomNumberGenerator.GetBytes(MollyShareCrypto.KeyLength);
+        SharedSecret = RandomNumberGenerator.GetBytes(MollyShareCrypto.KeyLength);
         GrantSignature = RandomNumberGenerator.GetBytes(64);
 
-        byte[] sharedSecret = corruptSharedSecret ? RandomNumberGenerator.GetBytes(32) : SharedSecret;
-        byte[] dataKeySealed = wrongDataKeySealed ? RandomNumberGenerator.GetBytes(81) : DataKeySealed;
+        byte[] sharedSecret = corruptSharedSecret ? RandomNumberGenerator.GetBytes(MollyShareCrypto.KeyLength) : SharedSecret;
+        byte[] dataKeySealed = wrongDataKeySealed ? RandomNumberGenerator.GetBytes(113) : DataKeySealed;
         DataKeySealedSharedEnc = MollyShareCrypto.Encrypt(sharedSecret, MollyShareCrypto.SharedDataKeyLabel, Entry, dataKeySealed);
 
         (byte Index, byte[] Value)[] shares = MollyShamir.Split(SharedSecret, Threshold, Trustees.Length);
@@ -198,14 +198,14 @@ public sealed class MollyTestShare
             byte[] shareT = MollyShareTestEncoding.ShareT(shares[i].Value, Entry, Trustees[i].Aci, Trustees[i].Key, i + 1, Threshold, Trustees.Length);
             shareT = shareTOverride?.Invoke(i, shareT) ?? shareT;
             ShareTSenc[i] = MollyShareCrypto.Encrypt(Skey, MollyShareCrypto.SkeyShareLabel, Entry, shareT);
-            Sealed[i] = RandomNumberGenerator.GetBytes(1395);
+            Sealed[i] = RandomNumberGenerator.GetBytes(1515);
             SealedSignatures[i] = RandomNumberGenerator.GetBytes(64);
             ApprovalSignatures[i] = RandomNumberGenerator.GetBytes(64);
             slots.Add(MollyShareTestEncoding.Slot(Trustees[i].Aci, Trustees[i].Key, i + 1, Sealed[i], SealedSignatures[i]));
         }
 
         ManifestSenc = EncryptManifest(MollyShareTestEncoding.Manifest(Entry, Threshold, slots));
-        RosterSealed = RandomNumberGenerator.GetBytes(52972);
+        RosterSealed = RandomNumberGenerator.GetBytes(52548);
         Descriptor = MollyShareTestEncoding.Descriptor(Entry, Revision, Owner.Aci, Owner.Key, Recipient.Aci, Recipient.Key, [RosterSealed, DataKeySealedSharedEnc, MetadataSealed, EncryptedFile, DataKeySealed]);
     }
 
@@ -242,7 +242,9 @@ public sealed class MollyShareTestClient(MollyShareService service, MollyRequest
     public MollyExchangeContext NewExchange(byte[]? recipientPublicKey = null)
     {
         recipientPublicKey ??= Convert.FromBase64String(protector.GetTransportKey().PublicKey);
-        return new MollyExchangeContext(new MollyPublicKeyId(MollyTestEnvelope.GetRecipientKeyId(recipientPublicKey)), RandomNumberGenerator.GetBytes(32), RandomNumberGenerator.GetBytes(16), MollyTestEnvelope.Now(), TimeSpan.Zero);
+        byte[] header = RandomNumberGenerator.GetBytes(MollyRequestProtector.HeaderLength);
+        MollyTestEnvelope.GetRecipientKeyId(recipientPublicKey).CopyTo(header, 0);
+        return new MollyExchangeContext(header, RandomNumberGenerator.GetBytes(16), MollyTestEnvelope.Now(), TimeSpan.Zero);
     }
 
     public static MollyShareRequest CreateRequest(string sessionId, byte[] body) => new() { Id = sessionId, Body = Base64(body) };
@@ -263,8 +265,8 @@ public sealed class MollyShareTestClient(MollyShareService service, MollyRequest
     public static MollyAssociateIdentity CreateIdentityProof(MollyTestIdentity identity, MollyExchangeContext exchange, byte[] transportPublicKey, string action = MollyApiActions.Associate)
     {
         byte[] agreement = new byte[32];
-        identity.PrivateKey.DeriveRawSecretAgreement(transportPublicKey, agreement);
-        byte[] mac = MollyShareCrypto.ComputeRequestMac(agreement, exchange.RecipientKeyId.AsSpan(), exchange.ClientEphemeralPublicKey, exchange.RequestNonce, exchange.RequestTimestamp, action, identity.Aci, identity.Key);
+        identity.PrivateKey.DeriveRawSecretAgreement(transportPublicKey.AsSpan(0, MollyHybridKem.X25519KeyLength), agreement);
+        byte[] mac = MollyShareCrypto.ComputeRequestMac(agreement, exchange.Header, exchange.RequestNonce, exchange.RequestTimestamp, action, identity.Aci, identity.Key);
 
         return new MollyAssociateIdentity { Aci = Base64(identity.Aci), IdentityKey = Base64(identity.Key), Mac = Base64(mac) };
     }

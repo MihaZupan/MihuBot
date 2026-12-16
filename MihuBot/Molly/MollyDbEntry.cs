@@ -6,9 +6,9 @@ using Microsoft.EntityFrameworkCore;
 namespace MihuBot.Molly;
 
 /// <summary>
-/// A single Molly device registration. Everything sensitive is stored with authenticated encryption
-/// under a key derived from the entry <see cref="Id"/> and the server key, so the database on its own
-/// is useless and rows can't be tampered with or swapped between entries.
+/// A single Molly device registration. Everything sensitive is stored with authenticated encryption under a
+/// cascade derived from the database key, bound to the entry <see cref="Id"/> and field as associated data, so the
+/// database on its own is useless and fields can't be tampered with or swapped between entries or fields.
 /// </summary>
 [Table("mollyEntries")]
 [Index(nameof(DerivedHash), IsUnique = true)]
@@ -17,7 +17,10 @@ public sealed class MollyDbEntry
 {
     public Guid Id { get; set; }
 
-    /// <summary>HMAC-SHA512 of the client-provided key hash, keyed with the server key.</summary>
+    /// <summary>
+    /// HMAC-SHA512 of the client-provided key hash, keyed with a key derived from the database key. Hashes keyed with the
+    /// database key itself (the legacy format) are moved to the current one as they log in.
+    /// </summary>
     public byte[] DerivedHash { get; set; } = [];
 
     /// <summary>
@@ -27,16 +30,16 @@ public sealed class MollyDbEntry
     /// </summary>
     public byte[]? PreviousDerivedHash { get; set; }
 
-    /// <summary>Secret handed back to the client on login, stored as <c>nonce || ciphertext || tag</c>.</summary>
+    /// <summary>Secret handed back to the client on login, stored as <c>salt || ciphertext || mac</c>.</summary>
     public byte[]? EncryptedServerHmac { get; set; }
 
     /// <summary>
     /// The pinned Android attestation state (<see cref="Attestation.MollyAttestationState"/>), stored as
-    /// <c>nonce || ciphertext || tag</c>. Null only once the entry was wiped.
+    /// <c>salt || ciphertext || mac</c>. Null only once the entry was wiped.
     /// </summary>
     public byte[]? EncryptedAttestationState { get; set; }
 
-    /// <summary>The associated nickname, stored as <c>nonce || ciphertext || tag</c>.</summary>
+    /// <summary>The associated nickname, stored as <c>salt || ciphertext || mac</c>.</summary>
     public byte[]? EncryptedNickname { get; set; }
 
     public DateTime CreatedAt { get; set; }

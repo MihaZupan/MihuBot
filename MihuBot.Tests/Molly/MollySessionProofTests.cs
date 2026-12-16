@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using MihuBot.Helpers.Crypto;
 using MihuBot.Molly;
 using MihuBot.Molly.Api;
 
@@ -12,17 +13,16 @@ public sealed class MollySessionProofTests(MollyServiceFixture fixture) : IClass
     public void Proof_MatchesTheDocumentedVector()
     {
         byte[] serverHmac = Enumerable.Range(0, 64).Select(i => (byte)i).ToArray();
-        var exchange = new MollyExchangeContext(new MollyPublicKeyId(Enumerable.Repeat((byte)0x11, 16).ToArray()), Enumerable.Repeat((byte)0x22, 32).ToArray(), Enumerable.Range(0, 16).Select(i => (byte)i).ToArray(), 1767225600, TimeSpan.Zero);
+        var exchange = new MollyExchangeContext([.. Enumerable.Repeat((byte)0x11, 16), .. Enumerable.Repeat((byte)0x22, MollyHybridKem.CiphertextLength)], Enumerable.Range(0, 16).Select(i => (byte)i).ToArray(), 1767225600, TimeSpan.Zero);
 
-        byte[] key = new byte[MollySessionProof.KeyLength];
-        MollySessionProof.DeriveKey(serverHmac, "session-id", key);
+        byte[] key = CombinedHkdf.DeriveKey(serverHmac, 64, "session-id"u8, "MihuBot.Molly.SessionProofKey"u8);
         Assert.Equal(DocumentedKey, Convert.ToHexString(key));
         Assert.Equal(DocumentedProof, MollySessionProof.Compute(serverHmac, "session-id", exchange with { Action = "dashboard-login" }));
     }
 
-    private const string DocumentedKey = "CE9E37D5AE1556B59BB815FD476F2254A2D8610ABBDF2EDB1258F969925E71591692F92A1921DACDB26A52AE2805F3EAD9F197AE8FCEB6D3EE61E6C2E3B41BCF";
+    private const string DocumentedKey = "D8CE066AF9707F69C6EDD1CF7E2DE9C79051757B66585F175B3DC6C138BE080455CF12CB5D7DFDA459EC4F6EEBE54F3C252BBD75A944E238B42CF0FE15AE8956";
 
-    private const string DocumentedProof = "SKajUvGvn2S0oMHMhXE9hF/p9pyRAwnSWYPsfZFIoucgnAAc66zggdQTSjDeH57naEia8vqSEzivmtA9ByDhQw==";
+    private const string DocumentedProof = "x8WWY4pqWtMUObFK4H3Bii8XEs6vsMGvOUUWqTp4tdzs7nfGXSc1tfQJxJldRGYgHxxU5DDNAmZpS9M38TauSA==";
 
     [Theory]
     [InlineData("missing")]

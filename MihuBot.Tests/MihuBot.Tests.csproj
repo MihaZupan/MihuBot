@@ -27,6 +27,7 @@
 
   <ItemGroup>
     <None Include="Molly\FileSharingVectors.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Molly\TransportVectors.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

@@ -111,7 +111,7 @@ public sealed class MollyPaddingTests : IDisposable
         Assert.Equal(dataLength, data.Length);
         byte[] body = _server.EncryptResponse(response, responseKey, exchange);
 
-        using var aead = new XAesGcm(responseKey);
+        using var aead = CascadeAead.DeriveFrom(responseKey, salt: default, MollyRequestProtector.ResponseAeadInfo);
         Assert.True(aead.TryDecrypt(body, out byte[]? plaintext));
         int paddingLength = plaintext.Length - 2 - data.Length;
         int minimumPaddingLength = Math.Max(0, 1024 - dataLength);
@@ -131,7 +131,7 @@ public sealed class MollyPaddingTests : IDisposable
         byte[] first = _server.EncryptResponse(response, responseKey, exchange);
         byte[] second = _server.EncryptResponse(response, responseKey, exchange);
 
-        using var aead = new XAesGcm(responseKey);
+        using var aead = CascadeAead.DeriveFrom(responseKey, salt: default, MollyRequestProtector.ResponseAeadInfo);
         Assert.True(aead.TryDecrypt(first, out byte[]? firstPlaintext));
         Assert.True(aead.TryDecrypt(second, out byte[]? secondPlaintext));
         Assert.NotEqual(firstPlaintext.AsSpan(2, 64).ToArray(), secondPlaintext.AsSpan(2, 64).ToArray());
@@ -148,7 +148,7 @@ public sealed class MollyPaddingTests : IDisposable
         var response = new MollyApiResponse { Status = "ok", Data = new string('a', dataLength) };
         byte[] data = JsonSerializer.SerializeToUtf8Bytes(response);
         int sizeClass = data.Length <= 1024 ? 1026 : bucketed ? MollyRequestProtector.PaddingBucketLength : 2 + data.Length;
-        using var aead = new XAesGcm(responseKey);
+        using var aead = CascadeAead.DeriveFrom(responseKey, salt: default, MollyRequestProtector.ResponseAeadInfo);
         var lengths = new HashSet<int>();
 
         for (int i = 0; i < 32; i++)
@@ -183,7 +183,7 @@ public sealed class MollyPaddingTests : IDisposable
 
         byte[] body = _server.EncryptResponse(response, responseKey, exchange, bucketed: true);
 
-        using var aead = new XAesGcm(responseKey);
+        using var aead = CascadeAead.DeriveFrom(responseKey, salt: default, MollyRequestProtector.ResponseAeadInfo);
         Assert.True(aead.TryDecrypt(body, out byte[]? plaintext));
         Assert.InRange(plaintext.Length, expectedLength, expectedLength + MollyRequestProtector.MaxRandomPaddingLength);
 
@@ -204,14 +204,14 @@ public sealed class MollyPaddingTests : IDisposable
             var data = new MollyShareResponse
             {
                 Result = "ok",
-                DataKeySealed = Convert.ToBase64String(Enumerable.Repeat(fill, 81).ToArray()),
-                EncryptedFile = Convert.ToBase64String(Enumerable.Repeat(fill, 65580).ToArray()),
+                DataKeySealed = Convert.ToBase64String(Enumerable.Repeat(fill, 113).ToArray()),
+                EncryptedFile = Convert.ToBase64String(Enumerable.Repeat(fill, 65668).ToArray()),
             };
 
             return _server.EncryptResponse(new MollyApiResponse { Status = "ok", Data = data }, responseKey, exchange, bucketed: true).Length;
         })];
 
-        int sizeClass = XAesGcm.CombinedOverheadInBytes + (6 * MollyRequestProtector.PaddingBucketLength);
+        int sizeClass = CascadeAead.OverheadInBytes + (6 * MollyRequestProtector.PaddingBucketLength);
         Assert.All(lengths, length => Assert.InRange(length, sizeClass, sizeClass + MollyRequestProtector.MaxRandomPaddingLength));
     }
 

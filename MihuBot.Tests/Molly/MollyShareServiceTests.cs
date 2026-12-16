@@ -129,7 +129,7 @@ public sealed class MollyShareServiceTests(MollyServiceFixture fixture) : MollyS
             // The third trustee's share claims the wrong index.
             if (i == 2)
             {
-                shareT[98] = 1;
+                shareT[130] = 1;
             }
 
             return shareT;
@@ -142,7 +142,7 @@ public sealed class MollyShareServiceTests(MollyServiceFixture fixture) : MollyS
         Assert.Equal("rejected", Result(await SendAsync(trustees[0], MollyApiActions.ShareApprove, share.ApproveBody(0, startedAt + 1))));
         Assert.Equal("rejected", Result(await SendAsync(trustees[0], MollyApiActions.ShareApprove, share.ApproveBody(1, startedAt))));
         Assert.Equal("rejected", Result(await SendAsync(trustees[2], MollyApiActions.ShareApprove, share.ApproveBody(2, startedAt))));
-        Assert.Equal("rejected", Result(await SendAsync(trustees[0], MollyApiActions.ShareApprove, MollyShareTestEncoding.ApproveBody(share.Entry, startedAt, RandomNumberGenerator.GetBytes(141), new byte[64]))));
+        Assert.Equal("rejected", Result(await SendAsync(trustees[0], MollyApiActions.ShareApprove, MollyShareTestEncoding.ApproveBody(share.Entry, startedAt, RandomNumberGenerator.GetBytes(261), new byte[64]))));
         Assert.Equal("rejected", Result(await SendAsync(trustees[0], MollyApiActions.ShareApprove, share.ApproveBody(0, startedAt)[..^1])));
         Assert.Equal("not-found", Result(await SendAsync(owner, MollyApiActions.ShareApprove, share.ApproveBody(0, startedAt))));
         Assert.Equal("not-found", Result(await SendAsync(recipient, MollyApiActions.ShareApprove, share.ApproveBody(0, startedAt))));
@@ -211,7 +211,7 @@ public sealed class MollyShareServiceTests(MollyServiceFixture fixture) : MollyS
         Assert.Equal("rejected", Result(await SendAsync(recipient, MollyApiActions.ShareStart, tampered)));
 
         // Authentic under SKEY, but listing B as a trustee.
-        byte[] manifest = MollyShareTestEncoding.Manifest(share.Entry, 1, [MollyShareTestEncoding.Slot(recipient.Identity.Aci, recipient.Identity.Key, 1, new byte[1395], new byte[64])]);
+        byte[] manifest = MollyShareTestEncoding.Manifest(share.Entry, 1, [MollyShareTestEncoding.Slot(recipient.Identity.Aci, recipient.Identity.Key, 1, new byte[1515], new byte[64])]);
         Assert.Equal("rejected", Result(await SendAsync(recipient, MollyApiActions.ShareStart, MollyShareTestEncoding.StartBody(share.Entry, share.EncryptManifest(manifest)))));
 
         Assert.Equal(MollyShareState.Active, (await GetEntryAsync(share))!.State);

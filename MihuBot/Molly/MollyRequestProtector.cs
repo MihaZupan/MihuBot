@@ -6,7 +6,6 @@ using System.Numerics.Tensors;
 using System.Security.Cryptography;
 using System.Text.Encodings.Web;
 using System.Text.Json;
-using MihuBot.Configuration;
 using MihuBot.Helpers.Crypto;
 using MihuBot.Molly.Api;
 
@@ -15,9 +14,9 @@ using MihuBot.Molly.Api;
 namespace MihuBot.Molly;
 
 /// <summary>
-/// Molly transport: <c>recipient key ID XOR tag (16) || ephemeral public key (32) ||
-/// nonce (24) || ciphertext || tag (16)</c>. Pinned static public keys are used
-/// exclusively for discovery; application requests require a rotating, memory-only key.
+/// Molly transport: <c>recipient key ID XOR tag (16) || <see cref="MollyHybridKem"/> ciphertext (1600) ||
+/// salt (32) || ciphertext || mac (64)</c>, sealed with <see cref="CascadeAead"/>; the recipient key ID is masked with the MAC's last 16 bytes.
+/// Static identity keys, pinned by digest, are used exclusively for discovery; application requests require a rotating, memory-only key.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -35,16 +34,20 @@ namespace MihuBot.Molly;
 /// </remarks>
 public sealed class MollyRequestProtector : IDisposable
 {
-    /// <summary>The first 16 bytes of SHA-512 of the recipient's raw X25519 public key.</summary>
+    /// <summary>The first 16 bytes of SHA-512 of the recipient's <see cref="MollyHybridKem"/> public key bundle.</summary>
     public const int RecipientKeyIdLength = 16;
 
-    public const int HeaderLength = RecipientKeyIdLength + EphemeralPublicKeyLength;
+    /// <summary>The length of each of the request and response keys.</summary>
+    public const int SessionKeyLength = 64;
 
-    /// <summary>The client's ephemeral public key in each request header.</summary>
-    private const int EphemeralPublicKeyLength = X25519DiffieHellman.PublicKeySizeInBytes;
+    public const int HeaderLength = RecipientKeyIdLength + MollyHybridKem.CiphertextLength;
 
     /// <summary>Domain separation for the HKDF step, so this key derivation is bound to this protocol.</summary>
-    private static ReadOnlySpan<byte> HkdfInfoLabel => "MihuBot.Molly.MollyRequestProtector.v2"u8;
+    private static ReadOnlySpan<byte> HkdfInfoLabel => "MihuBot.Molly.MollyRequestProtector.v3"u8;
+
+    internal static ReadOnlySpan<byte> RequestAeadInfo => "MihuBot.Molly.MollyRequestProtector.v3.Request"u8;
+
+    internal static ReadOnlySpan<byte> ResponseAeadInfo => "MihuBot.Molly.MollyRequestProtector.v3.Response"u8;
 
     /// <summary>Initial maximum clock skew, tightened when the replay cache turns over faster.</summary>
     public static readonly TimeSpan TimestampTolerance = TimeSpan.FromSeconds(30);
@@ -91,19 +94,26 @@ public sealed class MollyRequestProtector : IDisposable
     private readonly Lock _nonceLock = new();
     private TimeSpan _timestampTolerance = TimestampTolerance;
 
-    public MollyRequestProtector(IConfiguration configuration)
-        : this(configuration[OptionalFeatures.MollyTransportPrivateKeyName]!.Split(',', StringSplitOptions.TrimEntries).Select(Convert.FromBase64String))
+    public MollyRequestProtector(MollyKeyStore keyStore)
+        : this(keyStore.GetTransportIdentities)
     { }
 
     /// <summary>
     /// Exists so tests can supply key material, a clock, and a smaller replay window directly.
     /// </summary>
-    /// <param name="privateKey">The server's raw 32-byte X25519 private key.</param>
+    /// <param name="privateKey">The server's <see cref="MollyHybridKem"/> identity private key.</param>
     public MollyRequestProtector(ReadOnlySpan<byte> privateKey, TimeProvider? timeProvider = null, int trackedNonceCount = TrackedNonceCount)
-        : this([privateKey.ToArray()], timeProvider, trackedNonceCount)
+        : this(Fixed(privateKey.ToArray()), timeProvider, trackedNonceCount)
     { }
 
-    private MollyRequestProtector(IEnumerable<byte[]> privateKeys, TimeProvider? timeProvider = null, int trackedNonceCount = TrackedNonceCount)
+    private static Func<IReadOnlyList<byte[]>> Fixed(byte[] privateKey)
+    {
+        byte[][] keys = [privateKey];
+        return () => keys;
+    }
+
+    /// <param name="identitySource">The static identities' private keys, oldest first (<see cref="MollyTransportKeyRing"/>).</param>
+    internal MollyRequestProtector(Func<IReadOnlyList<byte[]>> identitySource, TimeProvider? timeProvider = null, int trackedNonceCount = TrackedNonceCount)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(trackedNonceCount, 1);
 
@@ -114,14 +124,24 @@ public sealed class MollyRequestProtector : IDisposable
         // Add must detect duplicates before eviction, without growing the set.
         _nonces = new HashSet<string>(checked(trackedNonceCount + 1), StringComparer.Ordinal);
 
-        _keys = new MollyTransportKeyRing(privateKeys, _timeProvider);
+        _keys = new MollyTransportKeyRing(identitySource, _timeProvider);
     }
 
+    /// <summary>The current descriptor, including the newest discovery bundle.</summary>
     public MollyTransportKeyResponse GetTransportKey() => _keys.GetCurrentKey();
+
+    /// <summary>The current descriptor for <paramref name="exchange"/>, with the newest discovery bundle only if the client doesn't pin it.</summary>
+    public MollyTransportKeyResponse GetTransportKey(MollyExchangeContext exchange) => _keys.GetCurrentKey(exchange.DiscoveryKeyId);
+
+    /// <summary>
+    /// The retained discovery bundle with key ID <paramref name="keyId"/>, encrypted under a key derived from its digest
+    /// (see README.md, "Discovery"). Null if there's no such identity.
+    /// </summary>
+    public byte[]? GetEncryptedDiscoveryBundle(MollyPublicKeyId keyId) => _keys.GetEncryptedDiscoveryBundle(keyId);
 
     /// <summary>
     /// Opens a sealed request and checks that it is fresh and hasn't been seen before. On success,
-    /// <paramref name="responseKey"/> holds the 32-byte key for encrypting the response.
+    /// <paramref name="responseKey"/> holds the <see cref="SessionKeyLength"/>-byte key for encrypting the response.
     /// A rejected request consumes nothing, so a client whose clock is off can retry after correcting it.
     /// </summary>
     /// <remarks>The nonce is only remembered once the request is accepted.</remarks>
@@ -135,29 +155,28 @@ public sealed class MollyRequestProtector : IDisposable
         responseKey = null;
         exchange = null;
 
-        if (body.Length < HeaderLength + XAesGcm.CombinedOverheadInBytes + sizeof(ushort))
+        if (body.Length < HeaderLength + CascadeAead.OverheadInBytes + sizeof(ushort))
         {
             return false;
         }
 
-        Span<byte> header = stackalloc byte[HeaderLength];
-        body.Slice(0, HeaderLength).CopyTo(header);
-        TensorPrimitives.Xor(header.Slice(0, RecipientKeyIdLength), body.Slice(body.Length - RecipientKeyIdLength), header.Slice(0, RecipientKeyIdLength));
+        byte[] header = body.Slice(0, HeaderLength).ToArray();
+        TensorPrimitives.Xor(header.AsSpan(0, RecipientKeyIdLength), body.Slice(body.Length - RecipientKeyIdLength), header.AsSpan(0, RecipientKeyIdLength));
 
         if (!TryDeriveSessionKeys(header, out byte[]? requestKey, out byte[]? derivedResponseKey, out bool bootstrap, out DateTimeOffset keyCreatedAt, out MollyTransportKeyRing.TransportKey? transportKey))
         {
-            // A low-order / contributory ephemeral key (all-zero agreement) or other derivation
-            // failure - the ephemeral key is attacker-controlled, so this is just a bad request.
+            // An unknown key or a low-order X25519 key (all-zero agreement) -
+            // the header is attacker-controlled, so this is just a bad request.
             return false;
         }
 
-        using (var aead = new XAesGcm(requestKey))
+        using (CascadeAead aead = CascadeAead.DeriveFrom(requestKey, salt: default, RequestAeadInfo))
         {
             CryptographicOperations.ZeroMemory(requestKey);
 
             if (!aead.TryDecrypt(body.Slice(HeaderLength), out byte[]? plaintext))
             {
-                // Not sealed to our key, tampered with, or a bad ephemeral key.
+                // Not sealed to our key, tampered with, or a bad encapsulation.
                 return false;
             }
 
@@ -184,6 +203,7 @@ public sealed class MollyRequestProtector : IDisposable
             string.IsNullOrEmpty(request.Action) ||
             bootstrap != string.Equals(request.Action, MollyApiActions.TransportKey, StringComparison.Ordinal) ||
             (bootstrap && request.Data.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)) ||
+            !TryGetDiscoveryKeyId(request.DiscoveryKeyId, bootstrap, out MollyPublicKeyId? discoveryKeyId) ||
             !TryGetNonceCacheKey(request.Nonce, out string? nonce) ||
             !TryConsumeNonce(nonce, request.Timestamp))
         {
@@ -193,12 +213,32 @@ public sealed class MollyRequestProtector : IDisposable
 
         responseKey = derivedResponseKey;
         TimeSpan keyAge = bootstrap ? TimeSpan.MaxValue : _timeProvider.GetUtcNow() - keyCreatedAt;
-        exchange = new MollyExchangeContext(new MollyPublicKeyId(header.Slice(0, RecipientKeyIdLength)), header.Slice(RecipientKeyIdLength).ToArray(), Convert.FromBase64String(request.Nonce!), request.Timestamp, keyAge)
+        exchange = new MollyExchangeContext(header, Convert.FromBase64String(request.Nonce!), request.Timestamp, keyAge)
         {
             Action = request.Action,
             SessionProof = request.Proof,
             TransportKey = bootstrap ? null : transportKey,
+            DiscoveryKeyId = bootstrap ? new MollyPublicKeyId(header.AsSpan(0, RecipientKeyIdLength)) : discoveryKeyId,
         };
+        return true;
+    }
+
+    /// <summary>The envelope's optional <c>discoveryKeyId</c>: strict base64 of a key ID, and only in application requests.</summary>
+    private static bool TryGetDiscoveryKeyId(string? encoded, bool bootstrap, out MollyPublicKeyId? keyId)
+    {
+        keyId = null;
+
+        if (encoded is null)
+        {
+            return true;
+        }
+
+        if (bootstrap || !Base64Helpers.TryDecodeBase64(encoded, RecipientKeyIdLength, out byte[] decoded))
+        {
+            return false;
+        }
+
+        keyId = new MollyPublicKeyId(decoded);
         return true;
     }
 
@@ -214,7 +254,7 @@ public sealed class MollyRequestProtector : IDisposable
     /// </param>
     public byte[] EncryptResponse(MollyApiResponse response, ReadOnlySpan<byte> responseKey, MollyExchangeContext exchange, bool bucketed = false)
     {
-        response.TransportKey = _keys.GetKeyUpdate(exchange.RecipientKeyId);
+        response.TransportKey = _keys.GetKeyUpdate(exchange.RecipientKeyId, exchange.DiscoveryKeyId);
 
         byte[] data = JsonSerializer.SerializeToUtf8Bytes(response, s_responseJsonOptions);
 
@@ -231,14 +271,14 @@ public sealed class MollyRequestProtector : IDisposable
         data.CopyTo(plaintext, sizeof(ushort) + paddingLength);
         CryptographicOperations.ZeroMemory(data);
 
-        using var aead = new XAesGcm(responseKey);
+        using CascadeAead aead = CascadeAead.DeriveFrom(responseKey, salt: default, ResponseAeadInfo);
         byte[] encrypted = aead.Encrypt(plaintext);
         CryptographicOperations.ZeroMemory(plaintext);
         return encrypted;
     }
 
     /// <summary>
-    /// <c>X25519(transport private key, identity public key)</c> for the rotating key the exchange was sealed
+    /// <c>X25519(transport private key's X25519 part, identity public key)</c> for the rotating key the exchange was sealed
     /// to, authenticating file sharing requests. Uses the key resolved when the request was decrypted, so an
     /// accepted exchange still completes if the key retires meanwhile. Discovery keys, unknown keys, and
     /// low-order identity keys (an all-zero agreement) are rejected.
@@ -272,7 +312,7 @@ public sealed class MollyRequestProtector : IDisposable
 
         try
         {
-            key.DeriveRawSecretAgreement(identityPublicKey, shared);
+            key.DeriveX25519Agreement(identityPublicKey, shared);
         }
         catch (CryptographicException)
         {
@@ -289,14 +329,13 @@ public sealed class MollyRequestProtector : IDisposable
     }
 
     /// <summary>
-    /// ECDH followed by HKDF to separate 32-byte request and response keys, bound to the recipient
-    /// key ID and the client's ephemeral public key.
-    /// Direction separation prevents reflecting a request ciphertext as a response.
+    /// <see cref="MollyHybridKem"/> decapsulation followed by <see cref="CombinedHkdf"/> (the unmasked header as salt) to
+    /// separate request and response keys, bound to the whole header. Direction separation prevents reflecting a request
+    /// ciphertext as a response.
     /// </summary>
     /// <returns>
-    /// False if the agreement is rejected - a low-order ephemeral key yields an all-zero shared secret,
-    /// which the platform throws on per RFC 7748 6.1. The ephemeral key is attacker-controlled, so this
-    /// has to be a graceful rejection rather than an unhandled exception.
+    /// False if the key is unknown or the encapsulation is rejected (<see cref="MollyHybridKem.TryDecapsulate"/>). The
+    /// header is attacker-controlled, so this has to be a graceful rejection rather than an unhandled exception.
     /// </returns>
     private bool TryDeriveSessionKeys(ReadOnlySpan<byte> header, [NotNullWhen(true)] out byte[]? requestKey, [NotNullWhen(true)] out byte[]? responseKey, out bool bootstrap, out DateTimeOffset keyCreatedAt, out MollyTransportKeyRing.TransportKey? transportKey)
     {
@@ -307,23 +346,19 @@ public sealed class MollyRequestProtector : IDisposable
         bootstrap = false;
         keyCreatedAt = default;
         transportKey = null;
-        Span<byte> shared = stackalloc byte[X25519DiffieHellman.SecretAgreementSizeInBytes];
-        Span<byte> keys = stackalloc byte[2 * XAesGcm.KeySizeInBytes];
+        Span<byte> shared = stackalloc byte[MollyHybridKem.SharedSecretLength];
+        Span<byte> keys = stackalloc byte[2 * SessionKeyLength];
 
         try
         {
-            if (!_keys.TryDeriveSharedSecret(new MollyPublicKeyId(header.Slice(0, RecipientKeyIdLength)), header.Slice(RecipientKeyIdLength), shared, out bootstrap, out keyCreatedAt, out transportKey))
+            if (!_keys.TryDecapsulate(new MollyPublicKeyId(header.Slice(0, RecipientKeyIdLength)), header.Slice(RecipientKeyIdLength), shared, out bootstrap, out keyCreatedAt, out transportKey))
             {
                 return false;
             }
 
-            Span<byte> info = stackalloc byte[HkdfInfoLabel.Length + HeaderLength];
-            HkdfInfoLabel.CopyTo(info);
-            header.CopyTo(info.Slice(HkdfInfoLabel.Length));
-
-            HKDF.DeriveKey(HashAlgorithmName.SHA512, shared, keys, salt: default, info);
-            requestKey = keys.Slice(0, XAesGcm.KeySizeInBytes).ToArray();
-            responseKey = keys.Slice(XAesGcm.KeySizeInBytes).ToArray();
+            CombinedHkdf.DeriveKey(shared, keys, salt: header, HkdfInfoLabel);
+            requestKey = keys.Slice(0, SessionKeyLength).ToArray();
+            responseKey = keys.Slice(SessionKeyLength).ToArray();
             return true;
         }
         catch (CryptographicException)

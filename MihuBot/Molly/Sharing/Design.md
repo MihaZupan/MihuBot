@@ -84,10 +84,11 @@ quorum determines every share. These are accepted risks, not properties that enc
 
 ### Cryptographic framing
 
-- All symmetric encryption is XAES-256-GCM with random 24-byte nonces, each under a subkey derived with
-  HKDF-SHA512 from its key, purpose label and entry ID, with the same binding as associated data. Distinct
-  uses of one key (SKEY's roster and share envelopes) therefore never share a subkey. SHA-512 is used for
-  every hash, HMAC and HKDF; the only other hash is inside libsignal's fixed HPKE suite.
+- All symmetric encryption is the cascade AEAD ([../README.md](../README.md#cascade-aead)) with random 32-byte
+  salts, each keyed by the cascade's own key derivation from its key, with the purpose label and entry ID as context
+  and the same binding as associated data. Distinct uses of one key (SKEY's roster and share envelopes) therefore never
+  share derived keys. SHA-512 is used for every hash and HMAC, and keys are derived with the combined SHA-512/SHA3-512 HKDF; the only other hashes are inside the cascade and
+  libsignal's fixed HPKE suite.
 - Sealing is libsignal HPKE (`ECPublicKey.seal`), which uses a fresh ephemeral sender key per call, with a
   distinct `info` per purpose and associated data binding the entry, the recipient and A. A's long-term
   signing key authenticates the objects; compromising it does not open previously sealed ones.
@@ -112,8 +113,8 @@ quorum determines every share. These are accepted risks, not properties that enc
 
 ### Storage and metadata
 
-- S stores all uploaded objects and the recovery state, encrypted at rest under per-entry keys derived from
-  a server key. This protects against a leak of the database alone, not against a compromise of S.
+- S stores all uploaded objects and the recovery state, encrypted at rest under a key derived from a server
+  key and bound to their entry. This protects against a leak of the database alone, not against a compromise of S.
 - A keeps per grant only DATA_KEY sealed to B (never DATA_KEY or the file) and the pinned roster of each
   revision: B's identity, M, and every trustee's identity, index and share-envelope hash. These serve
   updates and the approval audit.
@@ -129,7 +130,7 @@ quorum determines every share. These are accepted risks, not properties that enc
 
 ## Cryptographic objects
 
-SKEY, SHARED_SECRET and DATA_KEY are independent random 256-bit keys. There is no symmetric key for B:
+SKEY, SHARED_SECRET and DATA_KEY are independent random 512-bit (64-byte) keys. There is no symmetric key for B:
 everything only B may open is sealed to B's identity key.
 
 | Object | Purpose |

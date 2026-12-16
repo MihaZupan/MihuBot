@@ -9,25 +9,28 @@ using MihuBot.Molly.Api;
 namespace MihuBot.Tests.Molly;
 
 /// <summary>
-/// The client half of the Molly transport: seals request bodies to the server's X25519 public key
-/// and reads the encrypted responses back. Mirrors <see cref="MollyRequestProtector"/>'s ECDH + HKDF
+/// The client half of the Molly transport: seals request bodies to the server's <see cref="MollyHybridKem"/> public key
+/// bundle and reads the encrypted responses back. Mirrors <see cref="MollyRequestProtector"/>'s KEM + HKDF
 /// derivation exactly, so an accidental change to either side fails the tests.
 /// </summary>
 public sealed class MollyTestEnvelope : IDisposable
 {
-    private const int EphemeralPublicKeyLength = 32;
     private const int RecipientKeyIdLength = 16;
-    private const int HeaderLength = RecipientKeyIdLength + EphemeralPublicKeyLength;
+    private const int HeaderLength = RecipientKeyIdLength + 32 + 1568;
 
-    private static ReadOnlySpan<byte> HkdfInfoLabel => "MihuBot.Molly.MollyRequestProtector.v2"u8;
+    private static ReadOnlySpan<byte> HkdfInfoLabel => "MihuBot.Molly.MollyRequestProtector.v3"u8;
+
+    private static ReadOnlySpan<byte> RequestAeadInfo => "MihuBot.Molly.MollyRequestProtector.v3.Request"u8;
+
+    private static ReadOnlySpan<byte> ResponseAeadInfo => "MihuBot.Molly.MollyRequestProtector.v3.Response"u8;
 
     private readonly byte[] _serverPublicKey;
 
     /// <summary>The key derived for the most recent request, reused to open its response.</summary>
     private byte[] _responseKey = [];
 
-    /// <summary>Set by <see cref="PrepareExchange"/> for the next request.</summary>
-    private X25519DiffieHellman? _nextEphemeral;
+    /// <summary>Set by <see cref="PrepareExchange"/> for the next request: its unmasked header and shared secret.</summary>
+    private (byte[] Header, byte[] SharedSecret)? _nextExchange;
 
     /// <summary>Set by <see cref="PrepareExchange"/> for the next request built by <see cref="EncryptRequest"/>.</summary>
     private string? _nextNonce;
@@ -92,34 +95,37 @@ public sealed class MollyTestEnvelope : IDisposable
     }
 
     /// <summary>
-    /// Generates the ephemeral key, request nonce and timestamp for the next request ahead of time and returns the
+    /// Encapsulates, and generates the request nonce and timestamp for the next request ahead of time and returns the
     /// exchange, so a proof can be bound to it before it's sealed - like the real client has to.
     /// </summary>
     public MollyExchangeContext PrepareExchange()
     {
-        _nextEphemeral?.Dispose();
-        _nextEphemeral = X25519DiffieHellman.GenerateKey();
+        _nextExchange = Encapsulate();
         _nextNonce = NewNonce();
         _nextTimestamp = Now();
         // The age is only known to the server; the client doesn't sign it.
-        return new MollyExchangeContext(new MollyPublicKeyId(GetRecipientKeyId(_serverPublicKey)), _nextEphemeral.ExportPublicKey(), Convert.FromBase64String(_nextNonce), _nextTimestamp.Value, TimeSpan.Zero);
+        return new MollyExchangeContext(_nextExchange.Value.Header, Convert.FromBase64String(_nextNonce), _nextTimestamp.Value, TimeSpan.Zero);
+    }
+
+    private (byte[] Header, byte[] SharedSecret) Encapsulate()
+    {
+        byte[] header = new byte[HeaderLength];
+        byte[] sharedSecret = new byte[MollyHybridKem.SharedSecretLength];
+        GetRecipientKeyId(_serverPublicKey).CopyTo(header, 0);
+        MollyHybridKem.Encapsulate(_serverPublicKey, header.AsSpan(RecipientKeyIdLength), sharedSecret);
+        return (header, sharedSecret);
     }
 
     /// <summary>Seals plaintext verbatim, including deliberately malformed padding frames.</summary>
     public byte[] EncryptRawPlaintext(ReadOnlySpan<byte> plaintext)
     {
-        using X25519DiffieHellman ephemeral = _nextEphemeral ?? X25519DiffieHellman.GenerateKey();
-        _nextEphemeral = null;
-        byte[] ephemeralPublicKey = ephemeral.ExportPublicKey();
-
-        byte[] header = new byte[HeaderLength];
-        GetRecipientKeyId(_serverPublicKey).CopyTo(header, 0);
-        ephemeralPublicKey.CopyTo(header, RecipientKeyIdLength);
-        (byte[] requestKey, byte[] responseKey) = DeriveSessionKeys(ephemeral, header);
+        (byte[] header, byte[] sharedSecret) = _nextExchange ?? Encapsulate();
+        _nextExchange = null;
+        (byte[] requestKey, byte[] responseKey) = DeriveSessionKeys(sharedSecret, header);
         CryptographicOperations.ZeroMemory(_responseKey);
         _responseKey = responseKey;
 
-        using var aead = new XAesGcm(requestKey);
+        using var aead = CascadeAead.DeriveFrom(requestKey, salt: default, RequestAeadInfo);
         byte[] sealedMessage = aead.Encrypt(plaintext);
 
         byte[] body = new byte[header.Length + sealedMessage.Length];
@@ -131,7 +137,7 @@ public sealed class MollyTestEnvelope : IDisposable
 
     public JsonElement DecryptResponse(byte[] body)
     {
-        using var aead = new XAesGcm(_responseKey);
+        using var aead = CascadeAead.DeriveFrom(_responseKey, salt: default, ResponseAeadInfo);
         Assert.True(aead.TryDecrypt(body, out byte[]? plaintext));
 
         try
@@ -147,20 +153,13 @@ public sealed class MollyTestEnvelope : IDisposable
         }
     }
 
-    private (byte[] RequestKey, byte[] ResponseKey) DeriveSessionKeys(X25519DiffieHellman ephemeral, ReadOnlySpan<byte> header)
+    private static (byte[] RequestKey, byte[] ResponseKey) DeriveSessionKeys(byte[] shared, ReadOnlySpan<byte> header)
     {
-        Span<byte> shared = stackalloc byte[X25519DiffieHellman.SecretAgreementSizeInBytes];
-        ephemeral.DeriveRawSecretAgreement(_serverPublicKey, shared);
-
         try
         {
-            Span<byte> info = stackalloc byte[HkdfInfoLabel.Length + HeaderLength];
-            HkdfInfoLabel.CopyTo(info);
-            header.CopyTo(info.Slice(HkdfInfoLabel.Length));
-
-            Span<byte> keys = stackalloc byte[64];
-            HKDF.DeriveKey(HashAlgorithmName.SHA512, shared, keys, salt: default, info);
-            return (keys.Slice(0, 32).ToArray(), keys.Slice(32).ToArray());
+            Span<byte> keys = stackalloc byte[2 * MollyRequestProtector.SessionKeyLength];
+            CombinedHkdf.DeriveKey(shared, keys, salt: header, HkdfInfoLabel);
+            return (keys.Slice(0, MollyRequestProtector.SessionKeyLength).ToArray(), keys.Slice(MollyRequestProtector.SessionKeyLength).ToArray());
         }
         finally
         {
@@ -171,6 +170,5 @@ public sealed class MollyTestEnvelope : IDisposable
     public void Dispose()
     {
         CryptographicOperations.ZeroMemory(_responseKey);
-        _nextEphemeral?.Dispose();
     }
 }

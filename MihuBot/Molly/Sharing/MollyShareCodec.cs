@@ -44,22 +44,22 @@ internal static class MollyShareCodec
     public const int HashLength = SHA512.HashSizeInBytes;
     public const int Capacity = 32;
 
-    public const int RosterSealedLength = 52972;
-    public const int DataKeySealedSharedEncLength = 121;
+    public const int RosterSealedLength = 52548;
+    public const int DataKeySealedSharedEncLength = 241;
     public const int MetadataSealedLength = 4145;
-    public const int EncryptedFileLength = 65580;
-    public const int DataKeySealedLength = 81;
-    public const int SkeyLength = 32;
+    public const int EncryptedFileLength = 65668;
+    public const int DataKeySealedLength = 113;
+    public const int SkeyLength = MollyShareCrypto.KeyLength;
 
-    public const int ShareLength = 32;
+    public const int ShareLength = MollyShareCrypto.KeyLength;
     public const int ShareTLength = 1 + ShareLength + EntryLength + AciLength + IdentityKeyLength + 3;
-    public const int ShareTSencLength = 141;
+    public const int ShareTSencLength = 261;
 
-    public const int SealedLength = 1395;
-    public const int SealedAreaLength = 1536;
+    public const int SealedLength = 1515;
+    public const int SealedAreaLength = 1520;
     public const int SlotLength = AciLength + IdentityKeyLength + 1 + sizeof(ushort) + SealedAreaLength + SignatureLength;
     public const int ManifestLength = 1 + EntryLength + 2 + (Capacity * SlotLength);
-    public const int ManifestSencLength = 52923;
+    public const int ManifestSencLength = 52499;
 
     /// <summary>Indices of the objects the descriptor commits to, in its order.</summary>
     public const int RosterSealedIndex = 0;

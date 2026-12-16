@@ -1,3 +1,4 @@
+using System.Buffers.Text;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Net;
@@ -69,9 +70,7 @@ public sealed class MollyApiFixture : IAsyncLifetime
 
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
-            ["Molly:DatabaseKey"] = MollyTestKeys.DatabaseKey,
-            ["Molly:TransportPrivateKey"] = MollyTestKeys.TransportPrivateKey,
-            ["Molly:AttestationApps"] = MollyTestPki.AppsConfiguration,
+            ["Molly:Enabled"] = "true",
         });
 
         // Test roots instead of Google's, and a revocation list that never touches the network.
@@ -89,7 +88,12 @@ public sealed class MollyApiFixture : IAsyncLifetime
             serviceProvider.GetRequiredService<ILogger<MollyService>>(),
             serviceProvider.GetRequiredService<MollyAttestationService>(),
             serviceProvider.GetRequiredService<IConfiguration>(),
+            serviceProvider.GetRequiredService<MollyDatabaseKeys>(),
             discordLogger: null));
+
+        // Instead of a MollyKeyStore, which would create its key directory.
+        builder.Services.AddSingleton(new MollyDatabaseKeys(MollyTestKeys.DatabaseKeyBytes));
+        builder.Services.AddSingleton(new MollyAttestationApps([MollyTestPki.App]));
 
         builder.Services.AddSingleton(_ => new MollyRequestProtector(MollyTestKeys.TransportPrivateKeyBytes, TimeProvider));
         builder.Services.AddSingleton(TimingFloor);
@@ -410,13 +414,46 @@ public sealed class MollyApiTests : IClassFixture<MollyApiFixture>, IDisposable
         Assert.Equal("ok", Status(envelope));
         MollyTransportKeyResponse key = Data(envelope).Deserialize<MollyTransportKeyResponse>()!;
         Assert.NotEqual(Convert.ToBase64String(MollyTestKeys.TransportPublicKeyBytes), key.PublicKey);
-        Assert.Equal(32, Convert.FromBase64String(key.PublicKey).Length);
+        Assert.Equal(MollyHybridKem.PublicKeyLength, Convert.FromBase64String(key.PublicKey).Length);
         Assert.InRange(key.ExpiresAt, MollyTestEnvelope.Now() + 29 * 60, MollyTestEnvelope.Now() + 30 * 60);
-        Assert.Equal(Convert.ToBase64String(MollyTestKeys.TransportPublicKeyBytes), key.DiscoveryPublicKey);
-        Assert.Equal(3, Data(envelope).EnumerateObject().Count());
+        // Sealed to the newest identity, which the client therefore already pins.
+        Assert.Null(key.DiscoveryBundle);
+        Assert.Equal(2, Data(envelope).EnumerateObject().Count());
 
         using HttpResponseMessage rejected = await PostRawAsync(bootstrap.EncryptRequest("login", LoginData(MollyTestKeys.NewKeyHash())));
         Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+    }
+
+    [Fact]
+    public async Task DiscoveryKey_ReturnsTheIdentityBundle_OnlyReadableWithItsDigest()
+    {
+        byte[] bundle = MollyTestKeys.TransportPublicKeyBytes;
+        string keyId = Base64Url.EncodeToString(MollyTestEnvelope.GetRecipientKeyId(bundle));
+
+        using HttpResponseMessage response = await GetDiscoveryKeyAsync($"?id={keyId}");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.True(response.Headers.CacheControl?.NoStore);
+
+        using (CascadeAead aead = CascadeAead.DeriveFrom(SHA512.HashData(bundle), salt: default, "MihuBot.Molly.DiscoveryBundle.v1"u8))
+        {
+            Assert.True(aead.TryDecrypt(await response.Content.ReadAsByteArrayAsync(), out byte[]? decrypted));
+            Assert.Equal(bundle, decrypted);
+        }
+
+        string rotatingKeyId = Base64Url.EncodeToString(MollyTestEnvelope.GetRecipientKeyId(Convert.FromBase64String(_fixture.TransportKey.PublicKey)));
+
+        foreach (string query in new[] { "", "?id=", $"?id={rotatingKeyId}", $"?id={keyId}A", $"?id={keyId[..^1]}", $"?id={Convert.ToBase64String(MollyTestEnvelope.GetRecipientKeyId(bundle))}" })
+        {
+            using HttpResponseMessage notFound = await GetDiscoveryKeyAsync(query);
+            Assert.Equal(HttpStatusCode.NotFound, notFound.StatusCode);
+        }
+    }
+
+    private async Task<HttpResponseMessage> GetDiscoveryKeyAsync(string query)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, $"{Group}/discovery-key{query}");
+        request.Headers.TryAddWithoutValidation("X-Real-IP", NewClientIp());
+        return await _fixture.Client.SendAsync(request);
     }
 
     [Fact]
@@ -692,12 +729,12 @@ public sealed class MollyApiTests : IClassFixture<MollyApiFixture>, IDisposable
 
         static string Result(JsonElement response) => Data(response).GetProperty("result").GetString()!;
 
-        static int Buckets(int count) => XAesGcm.CombinedOverheadInBytes + (count * MollyRequestProtector.PaddingBucketLength);
+        static int Buckets(int count) => CascadeAead.OverheadInBytes + (count * MollyRequestProtector.PaddingBucketLength);
 
         static void AssertSizeClass(int size, int length) => Assert.InRange(length, size, size + MollyRequestProtector.MaxRandomPaddingLength);
 
         // The size class of every small response, pings included.
-        const int Small = XAesGcm.CombinedOverheadInBytes + 2 + MollyRequestProtector.SmallPaddedDataLength;
+        const int Small = CascadeAead.OverheadInBytes + 2 + MollyRequestProtector.SmallPaddedDataLength;
 
         using (HttpResponseMessage pong = await PostRawAsync(_envelope.EncryptRequest("ping", $$"""{"id":"{{ownerSession}}"}""")))
         {

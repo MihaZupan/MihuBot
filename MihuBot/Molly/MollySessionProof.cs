@@ -19,39 +19,32 @@ public static class MollySessionProof
 {
     private const byte Version = 1;
 
-    public const int KeyLength = 64;
+    private const int KeyLength = 64;
 
     private static ReadOnlySpan<byte> KeyInfo => "MihuBot.Molly.SessionProofKey"u8;
 
     private static ReadOnlySpan<byte> Domain => "MihuBot.Molly.SessionProof"u8;
 
-    /// <summary><c>HKDF-SHA512(IKM = serverHmac, salt = UTF-8(sessionId), info = "MihuBot.Molly.SessionProofKey", L = 64)</c>.</summary>
-    public static void DeriveKey(ReadOnlySpan<byte> serverHmac, string sessionId, Span<byte> key)
-    {
-        ArgumentOutOfRangeException.ThrowIfNotEqual(key.Length, KeyLength);
-
-        HKDF.DeriveKey(HashAlgorithmName.SHA512, serverHmac, key, Encoding.UTF8.GetBytes(sessionId), KeyInfo);
-    }
 
     /// <summary>
     /// The proof a device holding <paramref name="serverHmac"/> sends within <paramref name="exchange"/>: standard padded base64 of
     /// an HMAC-SHA512 under the session's proof key, over a transcript whose fields are each <c>BE32(length) || bytes</c>.
+    /// The key is <c><see cref="CombinedHkdf"/>(IKM = serverHmac, salt = UTF-8(sessionId), info = "MihuBot.Molly.SessionProofKey", L = 64)</c>.
     /// </summary>
     public static string Compute(ReadOnlySpan<byte> serverHmac, string sessionId, MollyExchangeContext exchange)
     {
-        var transcript = new ValueByteBuilder(stackalloc byte[256]);
+        var transcript = new ValueByteBuilder(stackalloc byte[2048]);
 
         WriteField(ref transcript, Domain);
         WriteField(ref transcript, [Version]);
         WriteField(ref transcript, Encoding.UTF8.GetBytes(exchange.Action));
-        WriteField(ref transcript, exchange.RecipientKeyId.AsSpan());
-        WriteField(ref transcript, exchange.ClientEphemeralPublicKey);
+        WriteField(ref transcript, exchange.Header);
         WriteField(ref transcript, exchange.RequestNonce);
         WriteField(ref transcript, exchange.RequestTimestamp);
         WriteField(ref transcript, Encoding.UTF8.GetBytes(sessionId));
 
         Span<byte> key = stackalloc byte[KeyLength];
-        DeriveKey(serverHmac, sessionId, key);
+        CombinedHkdf.DeriveKey(serverHmac, key, Encoding.UTF8.GetBytes(sessionId), KeyInfo);
 
         try
         {

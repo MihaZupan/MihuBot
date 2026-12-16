@@ -19,18 +19,17 @@ public static class MollyAttestationTranscript
 
     /// <summary>
     /// The attestation challenge the per-login key must be generated with: SHA-512 over the exchange's
-    /// recipient key ID, ephemeral key and request nonce. The transport key is unpredictable before the
-    /// server publishes it, so the attestation can't predate it, and the ephemeral key and nonce make it
-    /// unique to the request.
+    /// unmasked transport header, request nonce and request timestamp. The transport key is unpredictable before the
+    /// server publishes it, so the attestation can't predate it, and the header's fresh encapsulations and the nonce
+    /// make it unique to the request.
     /// </summary>
     public static byte[] Challenge(MollyExchangeContext exchange)
     {
-        var writer = new ValueByteBuilder(stackalloc byte[256]);
+        var writer = new ValueByteBuilder(stackalloc byte[2048]);
 
         WriteField(ref writer, ChallengeDomain);
         WriteField(ref writer, [Version]);
-        WriteField(ref writer, exchange.RecipientKeyId.AsSpan());
-        WriteField(ref writer, exchange.ClientEphemeralPublicKey);
+        WriteField(ref writer, exchange.Header);
         WriteField(ref writer, exchange.RequestNonce);
         WriteField(ref writer, exchange.RequestTimestamp);
 
@@ -41,13 +40,12 @@ public static class MollyAttestationTranscript
 
     public static byte[] Build(MollyAttestationMode mode, MollyExchangeContext exchange, ReadOnlySpan<byte> keyHash, ReadOnlySpan<byte> signingPublicKey, ReadOnlySpan<byte> attestPublicKey, IReadOnlyList<byte[]> freshChain, IReadOnlyList<byte[]> signingKeyChain, IReadOnlyList<byte[]> attestKeyChain)
     {
-        var writer = new ValueByteBuilder(stackalloc byte[1024]);
+        var writer = new ValueByteBuilder(stackalloc byte[2048]);
 
         WriteField(ref writer, Domain);
         WriteField(ref writer, [Version]);
         WriteField(ref writer, Encoding.ASCII.GetBytes(mode.ToWireValue()));
-        WriteField(ref writer, exchange.RecipientKeyId.AsSpan());
-        WriteField(ref writer, exchange.ClientEphemeralPublicKey);
+        WriteField(ref writer, exchange.Header);
         WriteField(ref writer, keyHash);
         WriteField(ref writer, SHA512.HashData(signingPublicKey));
         WriteField(ref writer, attestPublicKey.IsEmpty ? [] : SHA512.HashData(attestPublicKey));

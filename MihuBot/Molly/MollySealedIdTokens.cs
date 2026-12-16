@@ -11,13 +11,12 @@ using MihuBot.Helpers.Crypto;
 namespace MihuBot.Molly;
 
 /// <summary>
-/// Seals an id and a timestamp into an opaque token, <c>base64(nonce || encrypted (id || ticks) || tag)</c>, that a
+/// Seals an id and a timestamp into an opaque token, <c>base64(salt || encrypted (id || ticks) || mac)</c>, that a
 /// client can neither read nor forge or tamper with.
 /// </summary>
 /// <remarks>
-/// XAES-256-GCM rather than plain AES-GCM because its 192-bit nonce can be randomly generated without a practical cap
-/// on the number of tokens issued under one key. A 96-bit AES-GCM nonce would have limited the server to ~2^32 tokens
-/// before nonce collisions - which are catastrophic for GCM - became a concern.
+/// Sealed with <see cref="CascadeAead"/>, whose random 256-bit salt gives every token its own layer keys and nonces,
+/// so there's no practical cap on the number of tokens issued under one key.
 /// </remarks>
 public sealed class MollySealedIdTokens
 {
@@ -25,20 +24,20 @@ public sealed class MollySealedIdTokens
 
     private const int PayloadLength = IdLength + sizeof(long);
 
-    private const int TokenLength = XAesGcm.NonceSizeInBytes + PayloadLength + XAesGcm.TagSizeInBytes;
+    private const int TokenLength = PayloadLength + CascadeAead.OverheadInBytes;
 
     /// <summary>Matches the minimum <see cref="MollyService"/> enforces for the database key.</summary>
     private const int MinDatabaseKeyLength = 32;
 
-    private readonly XAesGcm _aead;
+    private readonly CascadeAead _aead;
     private readonly bool _urlSafe;
 
     private int EncodedTokenLength => _urlSafe ? Base64Url.GetEncodedLength(TokenLength) : Base64.GetMaxEncodedToUtf8Length(TokenLength);
 
     /// <param name="urlSafe">Whether tokens are unpadded base64url rather than base64.</param>
-    private MollySealedIdTokens(ReadOnlySpan<byte> key, bool urlSafe)
+    private MollySealedIdTokens(CascadeAead aead, bool urlSafe)
     {
-        _aead = new XAesGcm(key);
+        _aead = aead;
         _urlSafe = urlSafe;
     }
 
@@ -48,21 +47,11 @@ public sealed class MollySealedIdTokens
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(databaseKey.Length, MinDatabaseKeyLength, OptionalFeatures.MollyDatabaseKeyName);
 
-        Span<byte> key = stackalloc byte[XAesGcm.KeySizeInBytes];
-        HKDF.DeriveKey(HashAlgorithmName.SHA512, databaseKey, key, salt: default, derivationInfo);
-
-        try
-        {
-            return new MollySealedIdTokens(key, urlSafe);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(key);
-        }
+        return new MollySealedIdTokens(CascadeAead.DeriveFrom(databaseKey, salt: default, derivationInfo), urlSafe);
     }
 
-    /// <summary>Under a random key, so tokens are only valid within this instance.</summary>
-    public static MollySealedIdTokens CreateEphemeral(bool urlSafe) => new(RandomNumberGenerator.GetBytes(XAesGcm.KeySizeInBytes), urlSafe);
+    /// <summary>Under random keys (<see cref="CascadeAead.CreateRandom"/>), so tokens are only valid within this instance.</summary>
+    public static MollySealedIdTokens CreateEphemeral(bool urlSafe) => new(CascadeAead.CreateRandom(), urlSafe);
 
     public string Protect(Guid id, DateTime timestamp)
     {

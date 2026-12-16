@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using MihuBot.DB;
+using MihuBot.Helpers.Crypto;
 using MihuBot.Molly;
 using MihuBot.Molly.Api;
 using MihuBot.Molly.Sharing;
@@ -76,7 +77,7 @@ public sealed class MollyShareQuotaTests(MollyServiceFixture fixture) : MollySha
     /// <summary>Stores active grants from <paramref name="owner"/> to <paramref name="recipient"/>, each from another device, as <c>share-create</c> would.</summary>
     private async Task SeedReceivedGrantsAsync(Party owner, Party recipient, Party trustee, int count)
     {
-        byte[] serverKey = MollyShareCrypto.DeriveServerKey(MollyTestKeys.DatabaseKeyBytes);
+        using CascadeAead atRest = MollyShareCrypto.CreateAtRestAead(MollyShareCrypto.DeriveServerKey(MollyTestKeys.DatabaseKeyBytes));
         byte[] recipientHash = PartyHashOf(recipient.Identity);
 
         await using MollyDbContext db = _fixture.DbFactory.CreateDbContext();
@@ -92,7 +93,7 @@ public sealed class MollyShareQuotaTests(MollyServiceFixture fixture) : MollySha
                 RecipientKeyHash = recipientHash,
                 State = MollyShareState.Active,
                 CreatedAt = DateTime.UtcNow,
-                EncryptedHeader = MollyShareCrypto.EncryptAtRest(serverKey, share.Entry, [(byte)MollyShareService.EntryField.Header], [.. share.Descriptor, .. share.GrantSignature]),
+                EncryptedHeader = MollyShareCrypto.EncryptAtRest(atRest, share.Entry, [(byte)MollyShareService.EntryField.Header], [.. share.Descriptor, .. share.GrantSignature]),
             });
         }
 

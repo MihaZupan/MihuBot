@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http.Extensions;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using MihuBot.Configuration;
@@ -26,10 +27,13 @@ public static class MollyServiceExtensions
 
     /// <summary>
     /// Registers the Molly services. The caller is responsible for checking
-    /// <see cref="OptionalFeatures.Molly"/> first - <see cref="MollyService"/> throws without its keys.
+    /// <see cref="OptionalFeatures.Molly"/> first.
     /// </summary>
     public static IServiceCollection AddMollyServices(this IServiceCollection services)
     {
+        services.TryAddSingleton<MollyKeyStore>();
+        services.TryAddSingleton(services => services.GetRequiredService<MollyKeyStore>().DatabaseKeys);
+        services.TryAddSingleton(services => services.GetRequiredService<MollyKeyStore>().AttestationApps);
         services.TryAddSingleton<MollyRateLimiter>();
         services.TryAddSingleton<MollyResponseTimingFloor>();
         services.TryAddSingleton<MollyRequestProtector>();
@@ -52,8 +56,32 @@ public static class MollyServiceExtensions
     public static RouteGroupBuilder MapMollyApis(this RouteGroupBuilder group)
     {
         group.MapPost("", HandleRequestAsync);
+        group.MapGet("discovery-key", HandleDiscoveryKeyRequest);
 
         return group;
+    }
+
+    /// <summary>
+    /// <c>GET discovery-key?id={keyId}</c>: the identity bundle with that recipient key ID (unpadded base64url), encrypted
+    /// so that only holders of its digest can read it (see README.md, "Discovery"). Unauthenticated and only used for
+    /// initial provisioning; anything else is a 404.
+    /// </summary>
+    private static IResult HandleDiscoveryKeyRequest(HttpContext context, [FromQuery] string? id, MollyRequestProtector protector, MollyRateLimiter rateLimiter)
+    {
+        if (!rateLimiter.TryEnter(context, out TimeSpan retryAfter))
+        {
+            context.Response.Headers.RetryAfter = ((int)Math.Ceiling(retryAfter.TotalSeconds)).ToString();
+            return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+        }
+
+        if (!Base64Helpers.TryDecodeBase64Url(id, MollyRequestProtector.RecipientKeyIdLength, out byte[] keyId) ||
+            protector.GetEncryptedDiscoveryBundle(new MollyPublicKeyId(keyId)) is not { } bundle)
+        {
+            return Results.NotFound();
+        }
+
+        context.Response.Headers.CacheControl = "no-store";
+        return Results.Bytes(bundle, EncryptedContentType);
     }
 
     private static async Task<IResult> HandleRequestAsync(HttpContext context, MollyService molly, MollyShareService shares, MollyRequestProtector protector, MollyRateLimiter rateLimiter, MollyResponseTimingFloor timingFloor, CancellationToken cancellationToken)
@@ -80,7 +108,7 @@ public static class MollyServiceExtensions
             }
 
             MollyApiResponse response = request.Action == MollyApiActions.TransportKey
-                ? new MollyApiResponse { Status = MollyResultStatus.Ok.ToWireValue(), Data = protector.GetTransportKey() }
+                ? new MollyApiResponse { Status = MollyResultStatus.Ok.ToWireValue(), Data = protector.GetTransportKey(exchange) }
                 : await ExecuteAsync(molly, shares, request, exchange, context.Request, cancellationToken);
 
             context.Response.Headers.CacheControl = "no-store";

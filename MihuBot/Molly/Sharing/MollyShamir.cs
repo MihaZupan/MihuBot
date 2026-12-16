@@ -102,6 +102,7 @@ internal static class MollyShamir
 
         int length = shares[0].Value.Length;
         Span<bool> seen = stackalloc bool[256];
+        seen.Clear();
 
         foreach ((byte index, byte[] value) in shares)
         {

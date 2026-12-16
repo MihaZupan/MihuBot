@@ -745,7 +745,7 @@ else
         // The address the dashboard was opened at, which the device can reach as well.
         string apiUrl = new Uri(new Uri(navigation.BaseUri), "api/molly").ToString();
 
-        MollySetupCode code = MollySetupCode.Create(apiUrl, protector.GetTransportKey().DiscoveryPublicKey, token.Token);
+        MollySetupCode code = MollySetupCode.Create(apiUrl, protector.GetTransportKey().DiscoveryBundle!, token.Token);
 
         _setupCode = new SetupCodeView(code, code.ToQrCodeDataUri(), token.ExpiresAt);
     }

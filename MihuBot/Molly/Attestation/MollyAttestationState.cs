@@ -42,7 +42,7 @@ public static class MollyAttestationModeExtensions
 
 /// <summary>
 /// What an entry pinned at enrollment, plus high-water marks that only ever move forward.
-/// Stored as JSON with per-entry authenticated encryption.
+/// Stored as JSON, encrypted like the rest of the entry.
 /// </summary>
 public sealed record MollyAttestationState
 {

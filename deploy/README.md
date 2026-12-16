@@ -162,8 +162,7 @@ debug channel (see `MihuBot/Configuration/OptionalFeatures.cs`):
 | `Qdrant:Host` (+`:Port`) | Vector search + semantic ingestion (FTS still works) |
 | `Hetzner:ApiKey` | Hetzner runner VMs → jobs fall back to Azure VMs |
 | `GoogleMaps:ApiKey` | Static map image on relayed Telegram locations |
-| `Molly:DatabaseKey` + `Molly:TransportPrivateKey` | Molly remote lockout API and dashboard. Transport private keys are comma-separated base64 32-byte keys, oldest first; a single key still works |
-| `Molly:AttestationApps` | Optional Molly app builds allowed to enroll: comma-separated `package:sha256` (hex SHA-256 of the app signing certificate). Without it, any well-formed app identity can enroll, and is pinned |
+| `Molly:Enabled` | Molly remote lockout API and dashboard. Its keys are generated in `Molly:KeyDirectory` (default `State/MollyKeys`) |
 | `Molly:AlertEmailConnectionString`+`:AlertEmailFrom` | Emails Molly alerts via Azure Communication Services. Recipients come from the runtime `Molly.AlertEmailTo` config key (comma-separated). Every recipient must have a Proton Mail key |
 | `Youtube:ApiKey` | YouTube API search/playlists (scraping fallback remains) |
 | `YoutubeArchive:Directory` | YouTube archival API. Use `/youtube-archive` for the archive mount; configure comma-separated tokens through global runtime `YoutubeArchive.SharedSecrets` |
@@ -172,10 +171,16 @@ debug channel (see `MihuBot/Configuration/OptionalFeatures.cs`):
 | `Tenor:ApiKey` | Tenor links in `!emote` |
 | `Minecraft:Host`+`RconPassword` | `!mc`, Minecraft remote page + nav link |
 | `QBittorrent:Host`/`Username`/`Password` | `!pirate` |
-
-To rotate Molly's discovery key, append the new private key to `Molly:TransportPrivateKey`
-and restart. Retain older keys until clients have adopted the new pin, then remove them and restart.
 | `Jellyfin:Host`+`ApiKey` | `!pirate` |
+
+Molly's keys live in `MollyKeys.json` in its key directory (owner-only). Back it up separately from the databases:
+without it, Molly data can't be read and every device needs a new setup code. On the first start with `Molly:Enabled`
+set, a configured `Molly:DatabaseKey` is imported; remove it from the configuration only once `MollyKeys.json` exists and
+is backed up. `AttestationApps` in that file optionally lists the Molly app builds allowed to enroll, as
+`package:sha256` entries (hex SHA-256 of the app signing certificate); without any, every well-formed app identity can
+enroll, and is pinned. While it has none, a comma-separated `Molly:AttestationApps` is imported. Edit the file only
+while the bot is stopped.
+Discovery keys rotate automatically every 30 days; devices that don't check in for that long need a new setup code.
 
 With Azure OpenAI configured, startup automatically downloads the local speech
 model to `/data/State/Whisper/ggml-small.en.bin` if missing. Allow outbound HTTPS
@@ -198,13 +203,17 @@ For Molly, use a single instance or instance affinity. Avoid
 process dumps and memory snapshots that retain expired transport secrets.
 The client protocol is documented in [Molly's README](../MihuBot/Molly/README.md).
 
+The hybrid (X25519 + ML-KEM-1024) Molly transport replaces the X25519-only one, and `Molly:TransportPrivateKey`
+is no longer used. Set `Molly:Enabled=true`, which now turns Molly on, before starting the upgraded build. Before
+upgrading, ship the matching client and delete all file shares (they can't be read afterwards). After upgrading, every
+device needs a new setup code; until it has one and logs in, it can't unlock or receive lock and wipe commands.
+ML-KEM needs OpenSSL 3.5 or newer.
+
 Molly logins require Android attestation. Before upgrading, ship the attesting
-client (and optionally set `Molly:AttestationApps`); older clients can no longer unlock and
-their existing sessions stop working, but they still receive pending lock and wipe commands when
-they try to log in. Back up `State/MihuBot-molly.db` first.
+client (and optionally list its build in `AttestationApps`); older clients can no longer unlock and
+their existing sessions stop working. Back up `State/MihuBot-molly.db` first.
 New Molly devices need a setup code from the `/molly` dashboard (or from an enrolled
-device) to register; clients without setup code support can no longer set up or
-change their passphrase, but enrolled ones can still unlock.
+device) to register.
 If startup fails with `UNIQUE constraint failed: mollyEntries.DerivedHash`,
 duplicate registrations exist and must be resolved by hand. Allow outbound HTTPS
 to `android.googleapis.com` for the revocation list, cached in

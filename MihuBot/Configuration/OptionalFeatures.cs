@@ -1,7 +1,7 @@
 namespace MihuBot.Configuration;
 
 /// <summary>
-/// An integration that is only enabled when all of its configuration keys are present.
+/// An integration that is only enabled when all of its configuration keys are present (and not <c>false</c>).
 /// </summary>
 /// <param name="Keys">
 /// Keys in <see cref="IConfiguration"/>, or in <see cref="IConfigurationService"/> when <see cref="RuntimeConfiguration"/> is set.
@@ -37,26 +37,28 @@ public static class OptionalFeatures
     public static readonly OptionalFeature Minecraft = new("Minecraft RCON (!mc, minecraft-remote page)", "Minecraft:Host", "Minecraft:RconPassword");
 
     /// <summary>
-    /// The database key: mixed into stored key hashes and used to derive the at-rest encryption keys
-    /// for entry fields and id tokens (<see cref="MihuBot.Molly.MollySealedIdTokens"/>). Protects data at
-    /// rest; unrelated to the wire transport. Never leaves the server. Base64 encoded key material.
+    /// The database key from before <see cref="MihuBot.Molly.MollyKeyStore"/>, imported once when the store is created:
+    /// mixed into stored key hashes and used to derive the at-rest encryption keys for entry fields and id tokens
+    /// (<see cref="MihuBot.Molly.MollySealedIdTokens"/>). Not part of <see cref="Molly"/>. Base64 encoded key material.
     /// </summary>
     public const string MollyDatabaseKeyName = "Molly:DatabaseKey";
 
+    /// <summary>Enables Molly. Its keys are kept in <see cref="MollyKeyDirectoryName"/>, not configuration.</summary>
+    public const string MollyEnabledName = "Molly:Enabled";
+
     /// <summary>
-    /// The transport keys: the server's static X25519 private keys. Their public halves are pinned by
-    /// the closed-source Molly client. They authenticate discovery of rotating, memory-only keys;
-    /// application requests must use those rotating keys. Unrelated to the database. Never leaves the server.
-    /// Comma-separated base64 encoded raw 32-byte keys, oldest first. Discovery advertises the last key.
+    /// The directory of the server-managed Molly keys (<see cref="MihuBot.Molly.MollyKeyStore"/>): the static transport
+    /// identities, which setup codes pin and which authenticate discovery of rotating, memory-only keys, and the database
+    /// key. Not part of <see cref="Molly"/>; defaults to <c>State/MollyKeys</c>.
     /// </summary>
-    public const string MollyTransportPrivateKeyName = "Molly:TransportPrivateKey";
+    public const string MollyKeyDirectoryName = "Molly:KeyDirectory";
 
-    public static readonly OptionalFeature Molly = new("Molly remote lockout support (api/Molly, molly page)", MollyDatabaseKeyName, MollyTransportPrivateKeyName);
+    public static readonly OptionalFeature Molly = new("Molly remote lockout support (api/Molly, molly page)", MollyEnabledName);
 
     /// <summary>
-    /// The Molly app builds allowed to enroll with Android key attestation: comma-separated
-    /// <c>package:sha256hex</c> entries (SHA-256 of the app signing certificate). Without it any
-    /// well-formed app identity can enroll, and is then pinned. Not part of <see cref="Molly"/>.
+    /// The Molly app builds allowed to enroll with Android key attestation from before <see cref="MihuBot.Molly.MollyKeyStore"/>,
+    /// imported once while the store has none: comma-separated <c>package:sha256hex</c> entries (SHA-256 of the app signing
+    /// certificate). Without any, every well-formed app identity can enroll, and is then pinned. Not part of <see cref="Molly"/>.
     /// </summary>
     public const string MollyAttestationAppsName = "Molly:AttestationApps";
 
@@ -129,10 +131,14 @@ public static class OptionalFeatures
 
     public static bool IsConfigured(this IConfiguration configuration, OptionalFeature feature) =>
         (!feature.RequiresPersonalAzure || configuration.IsPersonalAzureEnabled()) &&
-        feature.Keys.All(key => !string.IsNullOrWhiteSpace(configuration[key]));
+        feature.Keys.All(key => IsSet(configuration[key]));
 
     public static bool IsConfigured(this IConfigurationService configuration, OptionalFeature feature) =>
-        feature.Keys.All(key => configuration.TryGet(null, key, out string value) && !string.IsNullOrWhiteSpace(value));
+        feature.Keys.All(key => configuration.TryGet(null, key, out string value) && IsSet(value));
+
+    /// <summary>Whether a feature key has a value, which turns its feature on. Flags like <see cref="MollyEnabledName"/> can also be <c>false</c>.</summary>
+    private static bool IsSet(string value) =>
+        !string.IsNullOrWhiteSpace(value) && !(bool.TryParse(value, out bool enabled) && !enabled);
 
     public static OptionalFeature[] GetMissingFeatures(IConfiguration configuration, IConfigurationService configurationService) =>
         [.. All.Where(feature => feature.RuntimeConfiguration

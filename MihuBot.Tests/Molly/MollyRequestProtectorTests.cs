@@ -112,7 +112,7 @@ public sealed class MollyRequestProtectorTests : IDisposable
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
-    [InlineData(48 + XAesGcm.NonceSizeInBytes + XAesGcm.TagSizeInBytes + 2 - 1)] // One byte short of the padding-length field.
+    [InlineData(48 + CascadeAead.OverheadInBytes + 2 - 1)] // One byte short of the padding-length field.
     public void ARequestTooShortToBeAnEnvelope_IsRejected(int length)
     {
         Assert.False(_protector.TryDecryptRequest(new byte[length], out _, out _, out _));

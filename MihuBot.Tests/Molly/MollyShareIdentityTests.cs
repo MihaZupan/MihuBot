@@ -32,7 +32,8 @@ public sealed class MollyShareIdentityTests(MollyServiceFixture fixture) : Molly
         MollyShareDbEntry stored = (await GetEntryAsync(share))!;
         const byte SkeyField = 4;
 
-        using var aead = new XAesGcm(derivedHash.AsSpan(0, XAesGcm.KeySizeInBytes));
+        // The stored hash can't stand in for the server key that at-rest fields are derived from.
+        using var aead = CascadeAead.DeriveFrom(derivedHash, salt: default, [.. MollyShareCrypto.Prefix, .. "at-rest"u8]);
         Assert.False(aead.TryDecrypt(stored.EncryptedSkey!, out _, [.. share.Entry, SkeyField]));
     }
 

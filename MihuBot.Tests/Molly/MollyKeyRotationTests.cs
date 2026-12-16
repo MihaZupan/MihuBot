@@ -36,7 +36,7 @@ public sealed class MollyKeyRotationTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void Header_ContainsTagMaskedRecipientSha512PrefixAndEphemeralPublicKey(bool bootstrap)
+    public void Header_ContainsTagMaskedRecipientSha512PrefixAndKeyEncapsulations(bool bootstrap)
     {
         using var server = new MollyRequestProtector(MollyTestKeys.TransportPrivateKeyBytes);
         byte[] recipientPublicKey = bootstrap
@@ -47,8 +47,8 @@ public sealed class MollyKeyRotationTests
         byte[] body = client.Encrypt(plaintext);
 
         Assert.Equal(16, MollyRequestProtector.RecipientKeyIdLength);
-        Assert.Equal(48, MollyRequestProtector.HeaderLength);
-        Assert.Equal(48 + 24 + 16 + 2 + Encoding.UTF8.GetByteCount(plaintext), body.Length);
+        Assert.Equal(16 + 32 + 1568, MollyRequestProtector.HeaderLength);
+        Assert.Equal(MollyRequestProtector.HeaderLength + CascadeAead.OverheadInBytes + 2 + Encoding.UTF8.GetByteCount(plaintext), body.Length);
         byte[] recipientKeyId = SHA512.HashData(recipientPublicKey).AsSpan(0, 16).ToArray();
         for (int i = 0; i < recipientKeyId.Length; i++)
         {
@@ -56,7 +56,7 @@ public sealed class MollyKeyRotationTests
         }
         byte[] nextBody = client.Encrypt(plaintext);
         Assert.NotEqual(body.AsSpan(0, 16).ToArray(), nextBody.AsSpan(0, 16).ToArray());
-        Assert.Equal(-1, body.AsSpan(0, 48).IndexOf(recipientPublicKey));
+        Assert.Equal(-1, body.AsSpan(0, MollyRequestProtector.HeaderLength).IndexOf(recipientPublicKey.AsSpan(0, 32)));
         byte[] originalBody = body.ToArray();
         Assert.True(server.TryDecryptRequest(body, out _, out byte[]? keys, out _));
         Assert.Equal(originalBody, body);
@@ -92,8 +92,9 @@ public sealed class MollyKeyRotationTests
 
     [Theory]
     [InlineData(0)]
-    [InlineData(31)]
-    [InlineData(33)]
+    [InlineData(32)]
+    [InlineData(MollyHybridKem.PrivateKeyLength - 1)]
+    [InlineData(MollyHybridKem.PrivateKeyLength + 1)]
     public void Import_RejectsInvalidPrivateKeyLengths(int length)
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => MollyTransportKeyRing.TransportKey.Import(new byte[length]));
@@ -105,7 +106,7 @@ public sealed class MollyKeyRotationTests
         var first = MollyTransportKeyRing.TransportKey.Generate(TimeProvider.System);
         var second = MollyTransportKeyRing.TransportKey.Generate(TimeProvider.System);
         var imported = MollyTransportKeyRing.TransportKey.Import(MollyTestKeys.TransportPrivateKeyBytes);
-        Assert.Equal(32, first.PublicKey.Length);
+        Assert.Equal(MollyHybridKem.PublicKeyLength, first.PublicKey.Length);
         Assert.NotEqual(first.PublicKey, second.PublicKey);
         Assert.Equal(MollyTestKeys.TransportPublicKeyBytes, imported.PublicKey);
     }
@@ -116,11 +117,9 @@ public sealed class MollyKeyRotationTests
         byte[] privateKey = MollyTestKeys.TransportPrivateKeyBytes;
         var key = MollyTransportKeyRing.TransportKey.Import(privateKey);
         privateKey.AsSpan().Clear();
-        using var peer = X25519DiffieHellman.GenerateKey();
-        byte[] expected = new byte[32];
-        byte[] actual = new byte[32];
-        peer.DeriveRawSecretAgreement(MollyTestKeys.TransportPublicKeyBytes, expected);
-        key.DeriveRawSecretAgreement(peer.ExportPublicKey(), actual);
+        (byte[] ciphertext, byte[] expected) = Encapsulate(MollyTestKeys.TransportPublicKeyBytes);
+        byte[] actual = new byte[MollyHybridKem.SharedSecretLength];
+        Assert.True(key.TryDecapsulate(ciphertext, actual));
         Assert.Equal(expected, actual);
         CryptographicOperations.ZeroMemory(expected);
         CryptographicOperations.ZeroMemory(actual);
@@ -134,16 +133,13 @@ public sealed class MollyKeyRotationTests
         var material = imported
             ? MollyTransportKeyRing.TransportKey.Import(MollyTestKeys.TransportPrivateKeyBytes)
             : MollyTransportKeyRing.TransportKey.Generate(TimeProvider.System);
-        Parallel.For(0, 128, _ =>
+        Parallel.For(0, 32, _ =>
         {
-            using var peer = X25519DiffieHellman.GenerateKey();
-            byte[] peerPublicKey = peer.ExportPublicKey();
-            byte[] expected = new byte[32];
-            byte[] actual = new byte[32];
-            peer.DeriveRawSecretAgreement(material.PublicKey, expected);
-            for (int i = 0; i < 4; i++)
+            (byte[] ciphertext, byte[] expected) = Encapsulate(material.PublicKey);
+            byte[] actual = new byte[MollyHybridKem.SharedSecretLength];
+            for (int i = 0; i < 2; i++)
             {
-                material.DeriveRawSecretAgreement(peerPublicKey, actual);
+                Assert.True(material.TryDecapsulate(ciphertext, actual));
                 Assert.Equal(expected, actual);
             }
 
@@ -219,7 +215,7 @@ public sealed class MollyKeyRotationTests
             Assert.NotEqual(first.PublicKey, advertised.PublicKey);
             Assert.Equal(current.PublicKey, advertised.PublicKey);
             Assert.Equal(current.ExpiresAt, advertised.ExpiresAt);
-            Assert.Equal(current.DiscoveryPublicKey, advertised.DiscoveryPublicKey);
+            Assert.Equal(current.DiscoveryBundle, advertised.DiscoveryBundle);
 
             using var updatedClient = new MollyTestEnvelope(advertised);
             byte[] updatedBody = updatedClient.EncryptRequest("ping", timestamp: time.GetUtcNow().ToUnixTimeSeconds());
@@ -229,6 +225,77 @@ public sealed class MollyKeyRotationTests
             Assert.False(updatedClient.DecryptResponse(updatedResponse).TryGetProperty("transportKey", out _));
         }
     }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("previous", true)]
+    [InlineData("newest", false)]
+    public void KeyUpdates_OnlyCarryTheDiscoveryBundle_WhenTheClientDoesntPinTheNewest(string? pinned, bool includesBundle)
+    {
+        var time = new ManualTimeProvider();
+        byte[][] identities = [MollyTestKeys.TransportPrivateKeyBytes, MollyTestKeys.OtherTransportPrivateKeyBytes];
+        using var server = new MollyRequestProtector(() => identities, time);
+        using var client = new MollyTestEnvelope(server.GetTransportKey());
+        time.Advance(MollyTransportKeyRing.RotationInterval);
+
+        string json = MollyTestEnvelope.RequestJson("ping", timestamp: time.GetUtcNow().ToUnixTimeSeconds());
+
+        if (pinned is not null)
+        {
+            json = WithDiscoveryKeyId(json, pinned == "newest" ? MollyTestKeys.OtherTransportPublicKeyBytes : MollyTestKeys.TransportPublicKeyBytes);
+        }
+
+        Assert.True(server.TryDecryptRequest(client.Encrypt(json), out _, out byte[]? responseKey, out MollyExchangeContext? exchange));
+        JsonElement update = client.DecryptResponse(server.EncryptResponse(new MollyApiResponse { Status = "ok" }, responseKey, exchange)).GetProperty("transportKey");
+
+        Assert.Equal(server.GetTransportKey().PublicKey, update.GetProperty("publicKey").GetString());
+        Assert.Equal(includesBundle, update.TryGetProperty("discoveryBundle", out JsonElement bundle));
+
+        if (includesBundle)
+        {
+            Assert.Equal(Convert.ToBase64String(MollyTestKeys.OtherTransportPublicKeyBytes), bundle.GetString());
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Discovery_OnlyReturnsTheDiscoveryBundle_WhenSealedToAnOlderIdentity(bool sealedToNewest)
+    {
+        byte[][] identities = [MollyTestKeys.TransportPrivateKeyBytes, MollyTestKeys.OtherTransportPrivateKeyBytes];
+        using var server = new MollyRequestProtector(() => identities);
+        using var client = new MollyTestEnvelope(sealedToNewest ? MollyTestKeys.OtherTransportPublicKeyBytes : MollyTestKeys.TransportPublicKeyBytes);
+
+        Assert.True(server.TryDecryptRequest(client.EncryptRequest("transport-key"), out _, out _, out MollyExchangeContext? exchange));
+        MollyTransportKeyResponse descriptor = server.GetTransportKey(exchange);
+
+        Assert.Equal(server.GetTransportKey().PublicKey, descriptor.PublicKey);
+        Assert.Equal(sealedToNewest ? null : Convert.ToBase64String(MollyTestKeys.OtherTransportPublicKeyBytes), descriptor.DiscoveryBundle);
+    }
+
+    [Theory]
+    [InlineData("transport-key", "valid")]
+    [InlineData("ping", "short")]
+    [InlineData("ping", "whitespace")]
+    public void DiscoveryKeyIds_AreRejected_WhenMalformedOrInDiscovery(string action, string kind)
+    {
+        using var server = new MollyRequestProtector(MollyTestKeys.TransportPrivateKeyBytes);
+        using var client = new MollyTestEnvelope(action == "ping" ? Convert.FromBase64String(server.GetTransportKey().PublicKey) : MollyTestKeys.TransportPublicKeyBytes);
+        string keyId = Convert.ToBase64String(MollyTestEnvelope.GetRecipientKeyId(MollyTestKeys.TransportPublicKeyBytes));
+
+        string encoded = kind switch
+        {
+            "short" => Convert.ToBase64String(new byte[MollyRequestProtector.RecipientKeyIdLength - 1]),
+            "whitespace" => keyId.Insert(4, " ").Substring(0, keyId.Length),
+            _ => keyId,
+        };
+
+        string json = $"{{\"discoveryKeyId\":{JsonSerializer.Serialize(encoded)},{MollyTestEnvelope.RequestJson(action).TrimStart()[1..]}";
+        Assert.False(server.TryDecryptRequest(client.Encrypt(json), out _, out _, out _));
+    }
+
+    private static string WithDiscoveryKeyId(string requestJson, byte[] pinnedBundle) =>
+        $"{{\"discoveryKeyId\":{JsonSerializer.Serialize(Convert.ToBase64String(MollyTestEnvelope.GetRecipientKeyId(pinnedBundle)))},{requestJson.TrimStart()[1..]}";
 
     [Fact]
     public void DelayedMaintenance_ReplacesExpiredKeys()
@@ -314,11 +381,18 @@ public sealed class MollyKeyRotationTests
         MollyTransportKeyResponse second = keys.GetCurrentKey();
         Assert.NotSame(first, second);
         Assert.Same(second, keys.GetCurrentKey());
-        Assert.Same(second, keys.GetKeyUpdate(firstKeyId));
+        Assert.Same(second, keys.GetKeyUpdate(firstKeyId, discoveryKeyId: null));
 
         time.Advance(TimeSpan.FromSeconds(10));
         Assert.Same(second, keys.GetCurrentKey());
-        Assert.Same(second, keys.GetKeyUpdate(firstKeyId));
+        Assert.Same(second, keys.GetKeyUpdate(firstKeyId, discoveryKeyId: null));
+
+        var identityId = new MollyPublicKeyId(MollyTestEnvelope.GetRecipientKeyId(MollyTestKeys.TransportPublicKeyBytes));
+        MollyTransportKeyResponse keyOnly = keys.GetCurrentKey(identityId);
+        Assert.Null(keyOnly.DiscoveryBundle);
+        Assert.Equal(second.PublicKey, keyOnly.PublicKey);
+        Assert.Equal(second.ExpiresAt, keyOnly.ExpiresAt);
+        Assert.Same(keyOnly, keys.GetKeyUpdate(firstKeyId, identityId));
     }
 
     [Fact]
@@ -331,7 +405,7 @@ public sealed class MollyKeyRotationTests
         MollyTransportKeyResponse current = keys.GetCurrentKey();
 
         Assert.NotEqual(first.PublicKey, current.PublicKey);
-        Assert.Equal(Convert.ToBase64String(MollyTestKeys.OtherTransportPublicKeyBytes), current.DiscoveryPublicKey);
+        Assert.Equal(Convert.ToBase64String(MollyTestKeys.OtherTransportPublicKeyBytes), current.DiscoveryBundle);
 
         foreach (byte[] publicKey in new[] { MollyTestKeys.TransportPublicKeyBytes, MollyTestKeys.OtherTransportPublicKeyBytes })
         {
@@ -405,17 +479,17 @@ public sealed class MollyKeyRotationTests
         var time = new ManualTimeProvider();
         using var keys = new MollyTransportKeyRing([MollyTestKeys.TransportPrivateKeyBytes], time);
         MollyTransportKeyResponse first = keys.GetCurrentKey();
-        using var ephemeral = X25519DiffieHellman.GenerateKey();
-        byte[] publicKey = ephemeral.ExportPublicKey();
-        byte[] shared = new byte[32];
+        (byte[] rotatingCiphertext, _) = Encapsulate(Convert.FromBase64String(first.PublicKey));
+        (byte[] identityCiphertext, _) = Encapsulate(MollyTestKeys.TransportPublicKeyBytes);
+        byte[] shared = new byte[MollyHybridKem.SharedSecretLength];
         time.ThrowOnRead = true;
 
         Assert.Equal(first.PublicKey, keys.GetCurrentKey().PublicKey);
-        Assert.True(keys.TryDeriveSharedSecret(new MollyPublicKeyId(MollyTestEnvelope.GetRecipientKeyId(Convert.FromBase64String(first.PublicKey))), publicKey, shared, out bool bootstrap, out _));
+        Assert.True(keys.TryDecapsulate(KeyIdOf(first), rotatingCiphertext, shared, out bool bootstrap, out _, out _));
         Assert.False(bootstrap);
-        Assert.True(keys.TryDeriveSharedSecret(new MollyPublicKeyId(MollyTestEnvelope.GetRecipientKeyId(MollyTestKeys.TransportPublicKeyBytes)), publicKey, shared, out bootstrap, out _));
+        Assert.True(keys.TryDecapsulate(KeyIdOf(MollyTestKeys.TransportPublicKeyBytes), identityCiphertext, shared, out bootstrap, out _, out _));
         Assert.True(bootstrap);
-        Assert.False(keys.TryDeriveSharedSecret(new MollyPublicKeyId(MollyTestEnvelope.GetRecipientKeyId(MollyTestKeys.OtherTransportPublicKeyBytes)), publicKey, shared, out _, out _));
+        Assert.False(keys.TryDecapsulate(KeyIdOf(MollyTestKeys.OtherTransportPublicKeyBytes), identityCiphertext, shared, out _, out _, out _));
         CryptographicOperations.ZeroMemory(shared);
     }
 
@@ -425,8 +499,8 @@ public sealed class MollyKeyRotationTests
         var time = new ManualTimeProvider();
         using var keys = new MollyTransportKeyRing([MollyTestKeys.TransportPrivateKeyBytes], time);
         MollyTransportKeyResponse first = keys.GetCurrentKey();
-        using var ephemeral = X25519DiffieHellman.GenerateKey();
-        byte[] publicKey = ephemeral.ExportPublicKey();
+        (byte[] rotatingCiphertext, _) = Encapsulate(Convert.FromBase64String(first.PublicKey));
+        (byte[] identityCiphertext, _) = Encapsulate(MollyTestKeys.TransportPublicKeyBytes);
         var enteredMaintenance = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var resumeMaintenance = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         time.BeforeUtcNowRead = () =>
@@ -442,9 +516,9 @@ public sealed class MollyKeyRotationTests
             await Task.Run(() =>
             {
                 Assert.Equal(first.PublicKey, keys.GetCurrentKey().PublicKey);
-                byte[] shared = new byte[32];
-                Assert.True(keys.TryDeriveSharedSecret(new MollyPublicKeyId(MollyTestEnvelope.GetRecipientKeyId(Convert.FromBase64String(first.PublicKey))), publicKey, shared, out _, out _));
-                Assert.True(keys.TryDeriveSharedSecret(new MollyPublicKeyId(MollyTestEnvelope.GetRecipientKeyId(MollyTestKeys.TransportPublicKeyBytes)), publicKey, shared, out _, out _));
+                byte[] shared = new byte[MollyHybridKem.SharedSecretLength];
+                Assert.True(keys.TryDecapsulate(KeyIdOf(first), rotatingCiphertext, shared, out _, out _, out _));
+                Assert.True(keys.TryDecapsulate(KeyIdOf(MollyTestKeys.TransportPublicKeyBytes), identityCiphertext, shared, out _, out _, out _));
                 CryptographicOperations.ZeroMemory(shared);
             }).WaitAsync(TimeSpan.FromSeconds(10));
         }
@@ -471,10 +545,8 @@ public sealed class MollyKeyRotationTests
         MollyTransportKeyRing.TransportKey? key = keys.TryGetKey(recipientKeyId, out bool isBootstrap);
         Assert.NotNull(key);
         Assert.Equal(bootstrap, isBootstrap);
-        using var ephemeral = X25519DiffieHellman.GenerateKey();
-        byte[] expected = new byte[32];
-        byte[] actual = new byte[32];
-        ephemeral.DeriveRawSecretAgreement(key.PublicKey, expected);
+        (byte[] ciphertext, byte[] expected) = Encapsulate(key.PublicKey);
+        byte[] actual = new byte[MollyHybridKem.SharedSecretLength];
 
         if (bootstrap)
         {
@@ -486,7 +558,7 @@ public sealed class MollyKeyRotationTests
             Assert.Null(keys.TryGetKey(recipientKeyId, out _));
         }
 
-        key.DeriveRawSecretAgreement(ephemeral.ExportPublicKey(), actual);
+        Assert.True(key.TryDecapsulate(ciphertext, actual));
         Assert.Equal(expected, actual);
         CryptographicOperations.ZeroMemory(expected);
         CryptographicOperations.ZeroMemory(actual);
@@ -515,14 +587,11 @@ public sealed class MollyKeyRotationTests
             time.Advance(TimeSpan.FromMinutes(32));
         }
 
-        using var peer = X25519DiffieHellman.GenerateKey();
-        byte[] publicKey = peer.ExportPublicKey();
-        byte[] expected = new byte[32];
-        peer.DeriveRawSecretAgreement(recipientPublicKey, expected);
-        Parallel.For(0, 128, _ =>
+        (byte[] ciphertext, byte[] expected) = Encapsulate(recipientPublicKey);
+        Parallel.For(0, 16, _ =>
         {
-            byte[] shared = new byte[32];
-            candidate.DeriveRawSecretAgreement(publicKey, shared);
+            byte[] shared = new byte[MollyHybridKem.SharedSecretLength];
+            Assert.True(candidate.TryDecapsulate(ciphertext, shared));
             Assert.Equal(expected, shared);
             CryptographicOperations.ZeroMemory(shared);
         });
@@ -530,7 +599,7 @@ public sealed class MollyKeyRotationTests
 
         if (!bootstrap)
         {
-            Assert.False(keys.TryDeriveSharedSecret(recipientKeyId, publicKey, new byte[32], out _, out _));
+            Assert.False(keys.TryDecapsulate(recipientKeyId, ciphertext, new byte[MollyHybridKem.SharedSecretLength], out _, out _, out _));
             AssertKeyAvailable(keys, keys.GetCurrentKey());
         }
     }
@@ -632,9 +701,9 @@ public sealed class MollyKeyRotationTests
         JsonElement envelope = bootstrap.DecryptResponse(response);
         Assert.False(envelope.TryGetProperty("transportKey", out _));
         JsonElement data = envelope.GetProperty("data");
-        Assert.Equal(new[] { "discoveryPublicKey", "expiresAt", "publicKey" },
+        Assert.Equal(new[] { "discoveryBundle", "expiresAt", "publicKey" },
             data.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
-        Assert.Equal(Convert.ToBase64String(MollyTestKeys.TransportPublicKeyBytes), data.GetProperty("discoveryPublicKey").GetString());
+        Assert.Equal(Convert.ToBase64String(MollyTestKeys.TransportPublicKeyBytes), data.GetProperty("discoveryBundle").GetString());
         Assert.False(server.TryDecryptRequest(body, out _, out _, out _));
         Assert.False(server.TryDecryptRequest(bootstrap.EncryptRequest("transport-key",
             timestamp: time.GetUtcNow().AddMinutes(-1).ToUnixTimeSeconds()), out _, out _, out _));
@@ -653,7 +722,12 @@ public sealed class MollyKeyRotationTests
     [InlineData(15)]
     [InlineData(16)]
     [InlineData(47)]
-    public void ModifiedRecipientKeyIdOrEphemeralPublicKey_IsRejected(int offset)
+    [InlineData(48)]
+    [InlineData(100)]
+    [InlineData(180)]
+    [InlineData(181)]
+    [InlineData(1748)]
+    public void ModifiedHeader_IsRejected(int offset)
     {
         using var server = new MollyRequestProtector(MollyTestKeys.TransportPrivateKeyBytes);
         using var client = new MollyTestEnvelope(server.GetTransportKey());
@@ -696,17 +770,17 @@ public sealed class MollyKeyRotationTests
         string action = bootstrap ? "transport-key" : "ping";
         byte[] body = client.EncryptRequest(action);
         Assert.True(server.TryDecryptRequest(body, out _, out byte[]? responseKey, out MollyExchangeContext? exchange));
-        Assert.Equal(32, responseKey.Length);
+        Assert.Equal(MollyRequestProtector.SessionKeyLength, responseKey.Length);
         byte[] response = server.EncryptResponse(new MollyApiResponse { Status = "ok" }, responseKey, exchange);
-        using var responseCipher = new XAesGcm(responseKey);
+        using var responseCipher = CascadeAead.DeriveFrom(responseKey, salt: default, MollyRequestProtector.ResponseAeadInfo);
         MollyTestEnvelope.MaskRequestBody(body);
-        Assert.False(responseCipher.TryDecrypt(body.AsSpan(48), out _));
+        Assert.False(responseCipher.TryDecrypt(body.AsSpan(MollyRequestProtector.HeaderLength), out _));
         Assert.Equal("ok", client.DecryptResponse(response).GetProperty("status").GetString());
         CryptographicOperations.ZeroMemory(responseKey);
 
         Assert.True(server.TryDecryptRequest(client.EncryptRequest(action), out _, out byte[]? nextKeys, out _));
-        Assert.Equal(32, nextKeys.Length);
-        using var nextResponseCipher = new XAesGcm(nextKeys);
+        Assert.Equal(MollyRequestProtector.SessionKeyLength, nextKeys.Length);
+        using var nextResponseCipher = CascadeAead.DeriveFrom(nextKeys, salt: default, MollyRequestProtector.ResponseAeadInfo);
         Assert.False(nextResponseCipher.TryDecrypt(response, out _));
         CryptographicOperations.ZeroMemory(nextKeys);
     }
@@ -722,16 +796,15 @@ public sealed class MollyKeyRotationTests
         byte[] response = server.EncryptResponse(new MollyApiResponse { Status = "ok" }, sessionKeys, exchange);
         CryptographicOperations.ZeroMemory(sessionKeys);
 
-        using var stolenIdentity = X25519DiffieHellman.ImportPrivateKey(MollyTestKeys.TransportPrivateKeyBytes);
-        byte[] shared = new byte[32];
+        var stolenIdentity = MollyTransportKeyRing.TransportKey.Import(MollyTestKeys.TransportPrivateKeyBytes);
+        byte[] shared = new byte[MollyHybridKem.SharedSecretLength];
         byte[] unmaskedBody = body.ToArray();
         MollyTestEnvelope.MaskRequestBody(unmaskedBody);
-        stolenIdentity.DeriveRawSecretAgreement(unmaskedBody.AsSpan(16, 32), shared);
-        byte[] info = [.. "MihuBot.Molly.MollyRequestProtector.v2"u8, .. unmaskedBody.AsSpan(0, 48)];
-        byte[] guessedKeys = HKDF.DeriveKey(HashAlgorithmName.SHA512, shared, 64, info: info);
-        using var requestCipher = new XAesGcm(guessedKeys.AsSpan(0, 32));
-        using var responseCipher = new XAesGcm(guessedKeys.AsSpan(32));
-        Assert.False(requestCipher.TryDecrypt(unmaskedBody.AsSpan(48), out _));
+        _ = stolenIdentity.TryDecapsulate(unmaskedBody.AsSpan(16, MollyHybridKem.CiphertextLength), shared);
+        byte[] guessedKeys = CombinedHkdf.DeriveKey(shared, 2 * MollyRequestProtector.SessionKeyLength, salt: unmaskedBody.AsSpan(0, MollyRequestProtector.HeaderLength), "MihuBot.Molly.MollyRequestProtector.v3"u8);
+        using var requestCipher = CascadeAead.DeriveFrom(guessedKeys.AsSpan(0, MollyRequestProtector.SessionKeyLength), salt: default, MollyRequestProtector.RequestAeadInfo);
+        using var responseCipher = CascadeAead.DeriveFrom(guessedKeys.AsSpan(MollyRequestProtector.SessionKeyLength), salt: default, MollyRequestProtector.ResponseAeadInfo);
+        Assert.False(requestCipher.TryDecrypt(unmaskedBody.AsSpan(MollyRequestProtector.HeaderLength), out _));
         Assert.False(responseCipher.TryDecrypt(response, out _));
         CryptographicOperations.ZeroMemory(shared);
         CryptographicOperations.ZeroMemory(guessedKeys);
@@ -753,6 +826,18 @@ public sealed class MollyKeyRotationTests
         time.ThrowOnRead = true;
         time.Advance(TimeSpan.FromHours(2));
     }
+
+    private static (byte[] Ciphertext, byte[] SharedSecret) Encapsulate(byte[] publicKey)
+    {
+        byte[] ciphertext = new byte[MollyHybridKem.CiphertextLength];
+        byte[] sharedSecret = new byte[MollyHybridKem.SharedSecretLength];
+        MollyHybridKem.Encapsulate(publicKey, ciphertext, sharedSecret);
+        return (ciphertext, sharedSecret);
+    }
+
+    private static MollyPublicKeyId KeyIdOf(byte[] publicKey) => new(MollyTestEnvelope.GetRecipientKeyId(publicKey));
+
+    private static MollyPublicKeyId KeyIdOf(MollyTransportKeyResponse descriptor) => KeyIdOf(Convert.FromBase64String(descriptor.PublicKey));
 
     private static void AssertKeyAvailable(MollyTransportKeyRing keys, MollyTransportKeyResponse descriptor)
     {

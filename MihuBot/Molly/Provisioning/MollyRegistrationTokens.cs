@@ -29,7 +29,7 @@ public sealed class MollyRegistrationTokens
     /// <summary>How many registration tokens all devices together may request per 24 hours. The dashboard isn't limited.</summary>
     public const int MaxForAllDevicesPerDay = 100;
 
-    // Kept from when this was a separate protector type, so tokens issued before stay valid.
+    // Named after the separate protector type this replaced.
     private static ReadOnlySpan<byte> DerivationInfo => "MihuBot.Molly.MollyRegistrationTokenProtector.v1"u8;
 
     private readonly MollySealedIdTokens _tokens;
@@ -93,7 +93,7 @@ public sealed class MollyRegistrationTokens
         return new MollyRegistrationToken(Protect(Guid.NewGuid(), now), now + Lifetime);
     }
 
-    /// <summary>Returns <c>base64url(nonce || encrypted (id || issuedAt ticks) || tag)</c>.</summary>
+    /// <summary>Returns <c>base64url(salt || encrypted (id || issuedAt ticks) || mac)</c>.</summary>
     internal string Protect(Guid id, DateTime issuedAt) => _tokens.Protect(id, issuedAt);
 
     /// <summary>Counts a token towards the issuance limits if neither is reached.</summary>

@@ -29,6 +29,13 @@ public sealed class MollyApiRequest
     [JsonPropertyName("proof")]
     public string? Proof { get; set; }
 
+    /// <summary>
+    /// Base64 of the recipient key ID of the discovery bundle the client has pinned, so key updates only carry the newest
+    /// bundle when it differs. Only in application requests; discovery is sealed to the pinned bundle itself.
+    /// </summary>
+    [JsonPropertyName("discoveryKeyId")]
+    public string? DiscoveryKeyId { get; set; }
+
     /// <summary>The action specific payload. <see cref="JsonValueKind.Undefined"/> when omitted.</summary>
     [JsonPropertyName("data")]
     public JsonElement Data { get; set; }

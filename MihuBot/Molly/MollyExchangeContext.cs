@@ -7,8 +7,10 @@ namespace MihuBot.Molly;
 /// <see cref="MollyRequestProtector"/>. Proofs are bound to it, so they can't be replayed
 /// inside a different exchange (one whose response an attacker can decrypt).
 /// </summary>
-/// <param name="RecipientKeyId">The unmasked recipient key ID.</param>
-/// <param name="ClientEphemeralPublicKey">The client's raw 32-byte X25519 ephemeral public key.</param>
+/// <param name="Header">
+/// The unmasked transport header: <c>recipientKeyId (16) || <see cref="MollyHybridKem"/> ciphertext</c>, which proofs bind
+/// in full. Its key encapsulations are fresh per request, and the server decapsulated them to accept it.
+/// </param>
 /// <param name="RequestNonce">The decoded 16-byte request nonce from the JSON envelope, which the transport only accepts once.</param>
 /// <param name="RequestTimestamp">
 /// The JSON envelope's <c>timestamp</c> (Unix seconds), which the transport only accepts while fresh. Proofs bind it along with
@@ -18,8 +20,11 @@ namespace MihuBot.Molly;
 /// How long ago the server generated the transport key the request was sealed to, when it was decrypted.
 /// Transport keys are unpredictable before they're published, so this bounds how old the attestation can be.
 /// </param>
-public sealed record MollyExchangeContext(MollyPublicKeyId RecipientKeyId, byte[] ClientEphemeralPublicKey, byte[] RequestNonce, long RequestTimestamp, TimeSpan RecipientKeyAge)
+public sealed record MollyExchangeContext(byte[] Header, byte[] RequestNonce, long RequestTimestamp, TimeSpan RecipientKeyAge)
 {
+    /// <summary>The unmasked recipient key ID at the start of <see cref="Header"/>.</summary>
+    public MollyPublicKeyId RecipientKeyId => new(Header.AsSpan(0, MollyRequestProtector.RecipientKeyIdLength));
+
     /// <summary>The envelope's <c>action</c>, which session proofs are bound to.</summary>
     public string Action { get; init; } = "";
 
@@ -28,6 +33,12 @@ public sealed record MollyExchangeContext(MollyPublicKeyId RecipientKeyId, byte[
     /// (<see cref="MollySessionProof"/>). Only checked for the actions that require it.
     /// </summary>
     public string? SessionProof { get; init; }
+
+    /// <summary>
+    /// The discovery bundle the client has pinned: the recipient of discovery exchanges, the envelope's <c>discoveryKeyId</c>
+    /// otherwise. Null if unknown, in which case key updates always carry the newest bundle.
+    /// </summary>
+    public MollyPublicKeyId? DiscoveryKeyId { get; init; }
 
     /// <summary>
     /// The rotating (never discovery) key the request was decrypted with, so later steps of the exchange

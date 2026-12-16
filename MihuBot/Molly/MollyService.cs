@@ -1,6 +1,5 @@
 using System.Buffers;
 using System.Buffers.Binary;
-using System.Buffers.Text;
 using System.Collections.Concurrent;
 using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
@@ -28,9 +27,9 @@ namespace MihuBot.Molly;
 /// Backend for the remote lockout support in the Molly Android app.
 /// </summary>
 /// <remarks>
-/// The server never sees the user's key, only a hash of it. That hash is mixed with the static database
-/// key (<c>HMAC-SHA512(keyHash, databaseKey)</c>) before it's stored or compared, so a database leak alone
-/// can't be used to brute-force weak client keys.
+/// The server never sees the user's key, only a hash of it. That hash is mixed with a key derived from the static
+/// database key (<c>HMAC-SHA512(CombinedHkdf(databaseKey, "MihuBot.Molly.KeyHash"), keyHash)</c>) before it's stored or
+/// compared, so a database leak alone can't be used to brute-force weak client keys.
 /// </remarks>
 public sealed class MollyService
 {
@@ -63,6 +62,15 @@ public sealed class MollyService
 
     private const int ServerHmacLength = 64;
     private const int IdLength = 16; // Guid
+    private const int LegacyEntryKeyLength = 32;
+
+    /// <summary>The cascade of all entry fields, which bind their entry and field as associated data.</summary>
+    private static ReadOnlySpan<byte> EntryAeadInfo => "MihuBot.Molly.Entry"u8;
+
+    /// <summary><see cref="MollyDbEntry.DerivedHash"/> is <c>HMAC-SHA512(CombinedHkdf(databaseKey, info), keyHash)</c>.</summary>
+    private static ReadOnlySpan<byte> KeyHashKeyInfo => "MihuBot.Molly.KeyHash"u8;
+
+    private const int KeyHashKeyLength = 64;
     private const int MinKeyHashLength = 32;
     private const int MaxKeyHashLength = 256;
 
@@ -112,6 +120,11 @@ public sealed class MollyService
     private readonly MollySealedIdTokens _idTokens;
     private readonly MollyAttestationService _attestation;
     private readonly byte[] _databaseKey;
+    private readonly byte[] _keyHashKey;
+    private readonly CascadeAead _entryAead;
+
+    /// <summary>Set once a pass of <see cref="MigrateLegacyFieldsAsync"/> found nothing left to re-encrypt.</summary>
+    private volatile bool _reencryptionComplete;
     private readonly MollyDashboardLoginLinks _dashboardLoginLinks;
 
     /// <summary>How long after a login its session can still move the entry to a new key hash (a passphrase change).</summary>
@@ -119,7 +132,7 @@ public sealed class MollyService
 
     public MollyRegistrationTokens RegistrationTokens { get; }
 
-    public MollyService(IDbContextFactory<MollyDbContext> db, ILogger<MollyService> logger, MollyAttestationService attestation, IConfiguration configuration, Logger? discordLogger, IConfigurationService? runtimeConfiguration = null, ProtonMailEncryptor? protonEncryptor = null, ServiceConfiguration? serviceConfiguration = null, TimeProvider? timeProvider = null)
+    public MollyService(IDbContextFactory<MollyDbContext> db, ILogger<MollyService> logger, MollyAttestationService attestation, IConfiguration configuration, MollyDatabaseKeys databaseKeys, Logger? discordLogger, IConfigurationService? runtimeConfiguration = null, ProtonMailEncryptor? protonEncryptor = null, ServiceConfiguration? serviceConfiguration = null, TimeProvider? timeProvider = null)
     {
         _db = db;
         _logger = logger;
@@ -136,12 +149,11 @@ public sealed class MollyService
             _protonEncryptor = protonEncryptor;
         }
 
-        // Trusted configuration, so a malformed value can just throw on startup.
-        _databaseKey = Convert.FromBase64String(configuration[OptionalFeatures.MollyDatabaseKeyName]!);
+        _databaseKey = databaseKeys.Current;
+        _keyHashKey = CombinedHkdf.DeriveKey(_databaseKey, KeyHashKeyLength, salt: default, KeyHashKeyInfo);
+        _entryAead = CascadeAead.DeriveFrom(_databaseKey, salt: default, EntryAeadInfo);
 
-        ArgumentOutOfRangeException.ThrowIfLessThan(_databaseKey.Length, MinKeyHashLength, OptionalFeatures.MollyDatabaseKeyName);
-
-        // Keep the existing purpose label so already-issued device session tokens remain valid.
+        // Named after the protector type this replaced.
         _idTokens = MollySealedIdTokens.CreateFromDatabaseKey(_databaseKey, "MihuBot.Molly.MollyIdProtector.v1"u8, urlSafe: false);
         RegistrationTokens = new MollyRegistrationTokens(_databaseKey, logger, serviceConfiguration);
         _dashboardLoginLinks = new MollyDashboardLoginLinks(timeProvider);
@@ -676,6 +688,7 @@ public sealed class MollyService
         await DeleteExpiredStatusAlertsAsync(cancellationToken);
         await DeleteExcessAlertsAsync(cancellationToken);
         await ClearExpiredIdentityBindingTimesAsync(cancellationToken);
+        await MigrateLegacyFieldsAsync(cancellationToken);
         RegistrationTokens.Prune();
     }
 
@@ -701,16 +714,21 @@ public sealed class MollyService
     /// <param name="exchange">The transport exchange the request arrived in, which the proof must be bound to.</param>
     public async Task<MollyLoginResult> LoginAsync(MollyLoginRequest request, MollyExchangeContext exchange, CancellationToken cancellationToken)
     {
-        if (!TryDecodeBase64(request.KeyHash, MinKeyHashLength, MaxKeyHashLength, out byte[] keyHashBytes))
+        if (!Base64Helpers.TryDecodeBase64(request.KeyHash, MinKeyHashLength, MaxKeyHashLength, out byte[] keyHashBytes))
         {
             return MollyLoginResult.Invalid;
         }
 
-        byte[] derivedHash = HMACSHA512.HashData(_databaseKey, keyHashBytes);
+        byte[] derivedHash = HMACSHA512.HashData(_keyHashKey, keyHashBytes);
+
+        // Hashes from before the key hash key, keyed with the database key directly. Moved as they're matched.
+        byte[] legacyHash = HMACSHA512.HashData(_databaseKey, keyHashBytes);
 
         await using MollyDbContext db = _db.CreateDbContext();
 
-        MollyDbEntry? match = await db.Entries.FirstOrDefaultAsync(e => e.DerivedHash == derivedHash || e.PreviousDerivedHash == derivedHash, cancellationToken);
+        MollyDbEntry? match = await db.Entries.FirstOrDefaultAsync(e =>
+            e.DerivedHash == derivedHash || e.PreviousDerivedHash == derivedHash ||
+            e.DerivedHash == legacyHash || e.PreviousDerivedHash == legacyHash, cancellationToken);
 
         if (match is null)
         {
@@ -721,6 +739,8 @@ public sealed class MollyService
 
             return await RegisterWithTokenAsync(db, request, keyHashBytes, derivedHash, exchange, cancellationToken);
         }
+
+        await MoveLegacyHashAsync(db, match, legacyHash, derivedHash, cancellationToken);
 
         MollyCommand pending = GetPendingCommand(match);
 
@@ -788,6 +808,44 @@ public sealed class MollyService
         byte[] serverHmac = Decrypt(id, match.EncryptedServerHmac, EncryptedField.ServerHmac);
 
         return MollyLoginResult.Success(_idTokens.Protect(id, now), serverHmac);
+    }
+
+    /// <summary>
+    /// Moves whichever of the entry's hashes matched <paramref name="legacyHash"/> (the login's key hash in the legacy format) to
+    /// <paramref name="derivedHash"/>, the same key hash in the current one.
+    /// Matching already proves knowledge of the key hash, so this happens before anything else, even for a locked entry.
+    /// Loses races silently: the login then fails the later checks of the hashes and is retried.
+    /// </summary>
+    private async Task MoveLegacyHashAsync(MollyDbContext db, MollyDbEntry entry, byte[] legacyHash, byte[] derivedHash, CancellationToken cancellationToken)
+    {
+        Guid id = entry.Id;
+
+        if (CryptographicOperations.FixedTimeEquals(entry.DerivedHash, legacyHash))
+        {
+            int updated = await db.Entries
+                .Where(e => e.Id == id && e.DerivedHash == legacyHash)
+                .ExecuteUpdateAsync(e => e.SetProperty(x => x.DerivedHash, derivedHash), cancellationToken);
+
+            if (updated > 0)
+            {
+                // Already stored, so a later save of the tracked entry mustn't write it again over concurrent changes.
+                db.Entry(entry).Property(x => x.DerivedHash).OriginalValue = derivedHash;
+                entry.DerivedHash = derivedHash;
+                _logger.LogInformation("Moved a Molly entry's key hash to the current format");
+            }
+        }
+        else if (entry.PreviousDerivedHash is { } previous && CryptographicOperations.FixedTimeEquals(previous, legacyHash))
+        {
+            int updated = await db.Entries
+                .Where(e => e.Id == id && e.PreviousDerivedHash == legacyHash)
+                .ExecuteUpdateAsync(e => e.SetProperty(x => x.PreviousDerivedHash, derivedHash), cancellationToken);
+
+            if (updated > 0)
+            {
+                db.Entry(entry).Property(x => x.PreviousDerivedHash).OriginalValue = derivedHash;
+                entry.PreviousDerivedHash = derivedHash;
+            }
+        }
     }
 
     /// <summary>
@@ -1418,7 +1476,7 @@ public sealed class MollyService
     {
         // There's no device to attest, so the entry is registered directly with plausible pinned state.
         // Nobody knows its random key hash, so it can never log in.
-        byte[] derivedHash = HMACSHA512.HashData(_databaseKey, RandomNumberGenerator.GetBytes(MinKeyHashLength));
+        byte[] derivedHash = HMACSHA512.HashData(_keyHashKey, RandomNumberGenerator.GetBytes(MinKeyHashLength));
 
         DateTime now = DateTime.UtcNow;
 
@@ -1457,7 +1515,7 @@ public sealed class MollyService
         }
 
         // Bound to a random identity, as associating requires one.
-        var exchange = new MollyExchangeContext(new MollyPublicKeyId(RandomNumberGenerator.GetBytes(MollyRequestProtector.RecipientKeyIdLength)), RandomNumberGenerator.GetBytes(32), RandomNumberGenerator.GetBytes(MollyRequestProtector.RequestNonceLength), DateTimeOffset.UtcNow.ToUnixTimeSeconds(), TimeSpan.Zero);
+        var exchange = new MollyExchangeContext(RandomNumberGenerator.GetBytes(MollyRequestProtector.HeaderLength), RandomNumberGenerator.GetBytes(MollyRequestProtector.RequestNonceLength), DateTimeOffset.UtcNow.ToUnixTimeSeconds(), TimeSpan.Zero);
         exchange = exchange with { Action = MollyApiActions.Associate };
         exchange = exchange with { SessionProof = MollySessionProof.Compute(login.ServerHmac!, login.ProtectedId, exchange) };
         await AssociateAsync(login.ProtectedId, nickname, RandomNumberGenerator.GetBytes(SHA512.HashSizeInBytes), exchange, cancellationToken);
@@ -1691,31 +1749,15 @@ public sealed class MollyService
         return "<unknown>";
     }
 
-    /// <summary>The per-entry XAES-256-GCM key. Derived from the entry id so every entry gets a distinct key.</summary>
-    private byte[] GetEntryKey(Guid id)
+    /// <summary>The key of fields written before <see cref="CascadeAead"/>: <c>HMAC-SHA512(databaseKey, id)[..32]</c>.</summary>
+    private static byte[] GetLegacyEntryKey(byte[] databaseKey, ReadOnlySpan<byte> id)
     {
-        Span<byte> idBytes = stackalloc byte[IdLength];
-        bool wrote = id.TryWriteBytes(idBytes);
-        Debug.Assert(wrote);
-
         Span<byte> hash = stackalloc byte[HMACSHA512.HashSizeInBytes];
-        HMACSHA512.HashData(_databaseKey, idBytes, hash);
+        HMACSHA512.HashData(databaseKey, id, hash);
 
-        return hash.Slice(0, XAesGcm.KeySizeInBytes).ToArray();
-    }
-
-    private XAesGcm CreateAead(Guid id)
-    {
-        byte[] key = GetEntryKey(id);
-
-        try
-        {
-            return new XAesGcm(key);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(key);
-        }
+        byte[] key = hash.Slice(0, LegacyEntryKeyLength).ToArray();
+        CryptographicOperations.ZeroMemory(hash);
+        return key;
     }
 
     internal MollyDeviceStatus TryDecryptDeviceStatus(MollyDbEntry entry)
@@ -1738,79 +1780,227 @@ public sealed class MollyService
     }
 
     /// <summary>
-    /// Encrypts to <c>nonce || ciphertext || tag</c>, so the nonce travels with the data it belongs to.
+    /// Encrypts with the entry cascade (<see cref="EntryAeadInfo"/>) to <c>salt || ciphertext || mac</c>, so the salt
+    /// travels with the data it belongs to. Every message gets its own layer keys from its random salt anyway, so one
+    /// cascade serves all entries.
     /// </summary>
     /// <remarks>
     /// Authenticated encryption rather than raw CBC: without a tag an attacker who can write to the
     /// database could flip bits in the decrypted plaintext, and the padding check would act as an oracle
-    /// that recovers plaintext without ever needing the server key. The entry id is passed as associated
-    /// data so a ciphertext can't be moved to a different row.
+    /// that recovers plaintext without ever needing the server key. The entry id and field are passed as associated
+    /// data so a ciphertext can't be moved to a different row or field.
     /// </remarks>
     private byte[] Encrypt(Guid id, ReadOnlySpan<byte> plaintext, EncryptedField field)
     {
         Span<byte> idBytes = stackalloc byte[IdLength + 1];
-        bool wrote = id.TryWriteBytes(idBytes);
-        Debug.Assert(wrote);
+        WriteAssociatedData(id, field, idBytes);
 
-        idBytes[IdLength] = (byte)field;
-
-        using XAesGcm aead = CreateAead(id);
-        return aead.Encrypt(plaintext, idBytes);
+        return _entryAead.Encrypt(plaintext, idBytes);
     }
 
-    /// <summary>Reverses <see cref="Encrypt"/>, splitting the nonce and tag back off the payload.</summary>
+    /// <summary><c>id || field</c>, the associated data of an entry field.</summary>
+    private static void WriteAssociatedData(Guid id, EncryptedField field, Span<byte> destination)
+    {
+        bool wrote = id.TryWriteBytes(destination);
+        Debug.Assert(wrote);
+
+        destination[IdLength] = (byte)field;
+    }
+
+    /// <summary>
+    /// Reverses <see cref="Encrypt"/>. Fields written before the switch to <see cref="CascadeAead"/> are still read as
+    /// XAES-256-GCM (<c>nonce || ciphertext || tag</c>) under <see cref="GetLegacyEntryKey"/>, with the same associated data.
+    /// </summary>
     /// <exception cref="CryptographicException">The payload is malformed, tampered with, or from a different entry.</exception>
-    private byte[] Decrypt(Guid id, ReadOnlySpan<byte> nonceCiphertextAndTag, EncryptedField field)
+    private byte[] Decrypt(Guid id, ReadOnlySpan<byte> encrypted, EncryptedField field) =>
+        TryDecrypt(id, encrypted, field, out byte[]? plaintext, out _)
+            ? plaintext
+            : throw new CryptographicException("The encrypted payload is malformed or failed authentication.");
+
+    /// <param name="isLegacy">Whether the field is in the legacy format, so it needs re-encrypting.</param>
+    private bool TryDecrypt(Guid id, ReadOnlySpan<byte> encrypted, EncryptedField field, [NotNullWhen(true)] out byte[]? plaintext, out bool isLegacy)
     {
         Span<byte> idBytes = stackalloc byte[IdLength + 1];
-        bool wrote = id.TryWriteBytes(idBytes);
-        Debug.Assert(wrote);
+        WriteAssociatedData(id, field, idBytes);
 
-        idBytes[IdLength] = (byte)field;
+        isLegacy = false;
 
-        using XAesGcm aead = CreateAead(id);
-
-        if (!aead.TryDecrypt(nonceCiphertextAndTag, out byte[]? plaintext, idBytes))
+        if (_entryAead.TryDecrypt(encrypted, out plaintext, idBytes))
         {
-            throw new CryptographicException("The encrypted payload is malformed or failed authentication.");
+            return true;
         }
 
-        return plaintext;
+        isLegacy = true;
+
+        byte[] key = GetLegacyEntryKey(_databaseKey, idBytes.Slice(0, IdLength));
+
+        try
+        {
+            using var legacyAead = new XAesGcm(key);
+            return legacyAead.TryDecrypt(encrypted, out plaintext, idBytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(key);
+        }
     }
 
-    /// <summary>Strict base64 of exactly <paramref name="length"/> bytes. See <see cref="TryDecodeBase64(string?, int, int, out byte[])"/>.</summary>
-    internal static bool TryDecodeBase64(string? value, int length, out byte[] bytes) => TryDecodeBase64(value, length, length, out bytes);
-
-    /// <summary>Strict base64, as sent by the app. Whitespace and other slack encodings are rejected.</summary>
-    internal static bool TryDecodeBase64(string? value, int minLength, int maxLength, out byte[] bytes)
+    /// <summary>
+    /// Re-encrypts legacy fields (<see cref="TryDecrypt"/>) in the current format. Key hashes can't be recomputed without the
+    /// client's input, so they move as devices log in. Runs periodically in the background.
+    /// </summary>
+    /// <returns>The number of fields that can't be read in either format, which were left alone.</returns>
+    public async Task<int> MigrateLegacyFieldsAsync(CancellationToken cancellationToken = default)
     {
-        bytes = [];
-
-        if (value is null || value.Length % 4 != 0)
+        if (_reencryptionComplete)
         {
-            return false;
+            return 0;
         }
 
-        int padding = value.EndsWith("==", StringComparison.Ordinal) ? 2 : value.EndsWith('=') ? 1 : 0;
-        int decodedLength = Base64.GetMaxDecodedFromUtf8Length(value.Length) - padding;
+        await DatabaseSetupHelper.MigrationsCompleted;
 
-        if (decodedLength < minLength || decodedLength > maxLength)
+        await using MollyDbContext db = _db.CreateDbContext();
+
+        (int reencrypted, int unreadable) = await ReencryptLegacyFieldsAsync(db, cancellationToken);
+
+        if (reencrypted > 0)
         {
-            return false;
+            _logger.LogInformation("Re-encrypted {Count} legacy Molly fields", reencrypted);
         }
 
-        // Convert silently skips whitespace, so the decoded length has to match what the input implies.
-        byte[] decoded = new byte[decodedLength];
+        _reencryptionComplete = unreadable == 0;
+        return unreadable;
+    }
+    /// <summary>
+    /// Re-encrypts every legacy entry field and alert in the current format. Each write only applies if the field still
+    /// holds what was read, so concurrent updates (e.g. a login replacing the pinned state) always win.
+    /// </summary>
+    private async Task<(int Reencrypted, int Unreadable)> ReencryptLegacyFieldsAsync(MollyDbContext db, CancellationToken cancellationToken)
+    {
+        int reencrypted = 0;
+        int unreadable = 0;
 
-        if (!Convert.TryFromBase64Chars(value, decoded, out int written) || written != decodedLength)
+        var entries = await db.Entries
+            .AsNoTracking()
+            .Select(e => new { e.Id, e.EncryptedServerHmac, e.EncryptedAttestationState, e.EncryptedNickname, e.EncryptedDeviceStatus })
+            .ToListAsync(cancellationToken);
+
+        foreach (var entry in entries)
         {
-            return false;
+            (EncryptedField Field, byte[]? Encrypted)[] fields =
+            [
+                (EncryptedField.ServerHmac, entry.EncryptedServerHmac),
+                (EncryptedField.AttestationState, entry.EncryptedAttestationState),
+                (EncryptedField.Nickname, entry.EncryptedNickname),
+                (EncryptedField.DeviceStatus, entry.EncryptedDeviceStatus),
+            ];
+
+            foreach ((EncryptedField field, byte[]? encrypted) in fields)
+            {
+                if (encrypted is null)
+                {
+                    continue;
+                }
+
+                byte[]? replacement = Reencrypt(entry.Id, field, encrypted);
+
+                if (replacement is null)
+                {
+                    unreadable++;
+                }
+                else if (!ReferenceEquals(replacement, encrypted))
+                {
+                    reencrypted += await ReplaceEntryFieldAsync(db, entry.Id, field, encrypted, replacement, cancellationToken);
+                }
+            }
         }
 
-        bytes = decoded;
-        return true;
+        long lastAlertId = 0;
+
+        while (true)
+        {
+            var alerts = await db.Alerts
+                .AsNoTracking()
+                .Where(a => a.Id > lastAlertId)
+                .OrderBy(a => a.Id)
+                .Select(a => new { a.Id, a.EntryId, a.EncryptedPayload })
+                .Take(1000)
+                .ToListAsync(cancellationToken);
+
+            if (alerts.Count == 0)
+            {
+                break;
+            }
+
+            foreach (var alert in alerts)
+            {
+                byte[] expected = alert.EncryptedPayload;
+                byte[]? replacement = Reencrypt(alert.EntryId, EncryptedField.Alert, expected);
+
+                if (replacement is null)
+                {
+                    unreadable++;
+                }
+                else if (!ReferenceEquals(replacement, expected))
+                {
+                    long alertId = alert.Id;
+
+                    reencrypted += await db.Alerts
+                        .Where(a => a.Id == alertId && a.EncryptedPayload == expected)
+                        .ExecuteUpdateAsync(a => a.SetProperty(x => x.EncryptedPayload, replacement), cancellationToken);
+                }
+            }
+
+            lastAlertId = alerts[^1].Id;
+        }
+
+        if (unreadable > 0)
+        {
+            _logger.LogWarning("{Count} Molly fields couldn't be read in either format", unreadable);
+        }
+
+        return (reencrypted, unreadable);
     }
 
+    /// <summary>Returns <paramref name="encrypted"/> itself if it's already current, its re-encryption otherwise, or null if it can't be read.</summary>
+    private byte[]? Reencrypt(Guid id, EncryptedField field, byte[] encrypted)
+    {
+        if (!TryDecrypt(id, encrypted, field, out byte[]? plaintext, out bool isLegacy))
+        {
+            return null;
+        }
+
+        try
+        {
+            return isLegacy ? Encrypt(id, plaintext, field) : encrypted;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plaintext);
+        }
+    }
+
+    private static async Task<int> ReplaceEntryFieldAsync(MollyDbContext db, Guid id, EncryptedField field, byte[] expected, byte[] replacement, CancellationToken cancellationToken)
+    {
+        IQueryable<MollyDbEntry> entry = db.Entries.Where(e => e.Id == id);
+
+        return field switch
+        {
+            EncryptedField.ServerHmac => await entry
+                .Where(e => e.EncryptedServerHmac == expected)
+                .ExecuteUpdateAsync(e => e.SetProperty(x => x.EncryptedServerHmac, replacement), cancellationToken),
+            EncryptedField.AttestationState => await entry
+                .Where(e => e.EncryptedAttestationState == expected)
+                .ExecuteUpdateAsync(e => e.SetProperty(x => x.EncryptedAttestationState, replacement), cancellationToken),
+            EncryptedField.Nickname => await entry
+                .Where(e => e.EncryptedNickname == expected)
+                .ExecuteUpdateAsync(e => e.SetProperty(x => x.EncryptedNickname, replacement), cancellationToken),
+            EncryptedField.DeviceStatus => await entry
+                .Where(e => e.EncryptedDeviceStatus == expected)
+                .ExecuteUpdateAsync(e => e.SetProperty(x => x.EncryptedDeviceStatus, replacement), cancellationToken),
+            _ => throw new UnreachableException($"Unexpected entry field {field}."),
+        };
+    }
     private enum EncryptedField : byte
     {
         ServerHmac = 0,

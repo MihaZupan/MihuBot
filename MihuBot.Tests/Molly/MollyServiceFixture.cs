@@ -19,17 +19,17 @@ namespace MihuBot.Tests.Molly;
 /// <summary>
 /// Test keys. These only ever exist in tests - the real ones come from configuration.
 /// The database key is base64 32-byte key material for <see cref="MollySealedIdTokens"/> and the at-rest
-/// encryption; the transport private key is a raw 32-byte X25519 private key for
+/// encryption; the transport private key is a <see cref="MollyHybridKem"/> identity private key for
 /// <see cref="MollyRequestProtector"/>, used by the client only to discover rotating transport keys.
 /// </summary>
 public static class MollyTestKeys
 {
     public const string DatabaseKey = "bW9sbHktdGVzdC1zZXJ2ZXIta2V5LTAxMjM0NTY3ODk=";
-    public const string TransportPrivateKey = "bW9sbHktdGVzdC1hcHAtc2VjcmV0LTAxMjM0NTY3ODk=";
+    public const string TransportPrivateKey = "N0ClHLMckQQVztKJmsECGamXMhRHGiEPIbmFLtupYvJsQE7/RTQAW3zgBmrxU4eba7HAUAPojNsgO74Wtlqeo03GTx0/vmeWuT00q3UIs7wnYjVOYFcXOvUHxsIE0zvS";
 
     /// <summary>A second set, for checking that a mismatched key doesn't validate.</summary>
     public const string OtherDatabaseKey = "bW9sbHktb3RoZXItc2VydmVyLWtleS0wMTIzNDU2Nzg=";
-    public const string OtherTransportPrivateKey = "bW9sbHktb3RoZXItYXBwLXNlY3JldC0wMTIzNDU2Nzg=";
+    public const string OtherTransportPrivateKey = "jlGVrQdGXNTDdryCIKT7Rky1/gmTzgYwlzhnNSpKBgqfmtjH7R/i5LzinqQChDWyKNdHmpM2sdCGS+i7YszGJnEtXboTJMZg9lTn8LZmVL5+hD0QUmToJdKkB+uPE6Kt";
 
     /// <summary>A random, correctly encoded client key hash.</summary>
     public static string NewKeyHash() => Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
@@ -47,17 +47,14 @@ public static class MollyTestKeys
 
     public static MollySealedIdTokens CreateIdTokens() => CreateIdTokens(DatabaseKeyBytes);
 
-    /// <summary>The public half of <see cref="TransportPrivateKey"/>, used to authenticate key discovery.</summary>
-    public static byte[] TransportPublicKeyBytes => PublicKeyOf(TransportPrivateKeyBytes);
+    /// <summary>The public bundle of <see cref="TransportPrivateKey"/>, used to authenticate key discovery.</summary>
+    public static byte[] TransportPublicKeyBytes => s_transportPublicKey.Value;
 
-    /// <summary>The public half of <see cref="OtherTransportPrivateKey"/>.</summary>
-    public static byte[] OtherTransportPublicKeyBytes => PublicKeyOf(OtherTransportPrivateKeyBytes);
+    /// <summary>The public bundle of <see cref="OtherTransportPrivateKey"/>.</summary>
+    public static byte[] OtherTransportPublicKeyBytes => s_otherTransportPublicKey.Value;
 
-    private static byte[] PublicKeyOf(byte[] privateKey)
-    {
-        using X25519DiffieHellman key = X25519DiffieHellman.ImportPrivateKey(privateKey);
-        return key.ExportPublicKey();
-    }
+    private static readonly Lazy<byte[]> s_transportPublicKey = new(() => MollyHybridKem.GetPublicKey(TransportPrivateKeyBytes));
+    private static readonly Lazy<byte[]> s_otherTransportPublicKey = new(() => MollyHybridKem.GetPublicKey(OtherTransportPrivateKeyBytes));
 }
 
 public static class MollyServiceTestExtensions
@@ -158,7 +155,7 @@ public sealed class MollyServiceFixture : IAsyncLifetime
         Revocations = CreateRevocations(_revocationCachePath);
         Assert.True(Revocations.Apply("""{"entries":{}}"""u8, DateTimeOffset.UtcNow));
 
-        Service = CreateService(MollyTestKeys.DatabaseKey, MollyTestKeys.TransportPrivateKey);
+        Service = CreateService(MollyTestKeys.DatabaseKey);
     }
 
     public static MollyAttestationRevocations CreateRevocations(string cachePath, TimeProvider? time = null) =>
@@ -221,19 +218,14 @@ public sealed class MollyServiceFixture : IAsyncLifetime
     }
 
     /// <summary>Creates another service over the same database, e.g. to test a different key.</summary>
-    public MollyService CreateService(string databaseKey, string transportPrivateKey, MollyAttestationService? attestation = null, ServiceConfiguration? serviceConfiguration = null, TimeProvider? timeProvider = null)
+    public MollyService CreateService(string databaseKey, MollyAttestationService? attestation = null, ServiceConfiguration? serviceConfiguration = null, TimeProvider? timeProvider = null)
     {
-        IConfiguration configuration = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["Molly:DatabaseKey"] = databaseKey,
-                ["Molly:TransportPrivateKey"] = transportPrivateKey,
-            })
-            .Build();
+        IConfiguration configuration = new ConfigurationBuilder().Build();
+        var databaseKeys = new MollyDatabaseKeys(Convert.FromBase64String(databaseKey));
 
         // No Discord connection in tests. MollyService treats that as "don't announce alerts" and
         // skips its maintenance loop, which the tests drive explicitly instead.
-        return new MollyService(DbFactory, _services.GetRequiredService<ILogger<MollyService>>(), attestation ?? CreateAttestationService(), configuration, discordLogger: null, serviceConfiguration: serviceConfiguration, timeProvider: timeProvider);
+        return new MollyService(DbFactory, _services.GetRequiredService<ILogger<MollyService>>(), attestation ?? CreateAttestationService(), configuration, databaseKeys, discordLogger: null, serviceConfiguration: serviceConfiguration, timeProvider: timeProvider);
     }
 
     public async Task<MollyDbEntry> GetEntryAsync(Guid id)

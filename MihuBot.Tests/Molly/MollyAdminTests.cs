@@ -21,7 +21,7 @@ public sealed class MollyAdminTests(MollyServiceFixture fixture) : IClassFixture
     public async Task ClientLink_LogsInWithoutAdminRights_RemovesQuery_AndKeepsTheCircuitLoggedIn()
     {
         var time = new FakeTimeProvider();
-        MollyService service = fixture.CreateService(MollyTestKeys.DatabaseKey, MollyTestKeys.TransportPrivateKey, timeProvider: time);
+        MollyService service = fixture.CreateService(MollyTestKeys.DatabaseKey, timeProvider: time);
         (string token, _) = await IssueLinkAsync(service);
         var navigation = new TestNavigationManager(token);
 
@@ -55,7 +55,7 @@ public sealed class MollyAdminTests(MollyServiceFixture fixture) : IClassFixture
     public async Task InvalidLinksAndPrerendering_DoNotUnlockTheDashboard(bool isInteractive, string state)
     {
         var time = new FakeTimeProvider();
-        MollyService service = fixture.CreateService(MollyTestKeys.DatabaseKey, MollyTestKeys.TransportPrivateKey, timeProvider: time);
+        MollyService service = fixture.CreateService(MollyTestKeys.DatabaseKey, timeProvider: time);
         (string token, Guid id) = await IssueLinkAsync(service);
 
         if (state == "invalid")

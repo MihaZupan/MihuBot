@@ -12,7 +12,7 @@ namespace MihuBot.Tests.Molly;
 /// <summary>
 /// Generates FileSharingVectors.json, the cross-language vectors that <see cref="MollyShareCryptoTests"/> and the Molly
 /// client's tests check their implementations against (see MihuBot/Molly/Sharing/README.md). Built from .NET primitives
-/// and the general <see cref="XAesGcm"/> helper rather than the server's file sharing code. After a format change, run
+/// and the general <see cref="CascadeAead"/> and <see cref="CombinedHkdf"/> helpers rather than the server's file sharing code. After a format change, run
 /// this test with <c>MIHUBOT_WRITE_FILE_SHARING_VECTORS=1</c> to rewrite the file, then copy it to the client's
 /// <c>app/src/test/resources/filesharing/</c>.
 /// </summary>
@@ -46,9 +46,9 @@ public sealed class FileSharingVectorsTests
         (int A, int B)[] gfPairs = [(0, 0), (1, 0x53), (0x53, 0xCA), (0x57, 0x83), (0xFF, 0xFF), (2, 0x80), (0x1B, 0x9D)];
         vectors["gfMul"] = JsonList(gfPairs.Select(p => JsonList([p.A, p.B, GfMul(p.A, p.B)])));
 
-        byte[] secret = Det("secret", 32);
+        byte[] secret = Det("secret", 64);
         const int Threshold = 3, Count = 5;
-        byte[][] coefficients = [.. Enumerable.Range(1, Threshold - 1).Select(i => Det($"coefficient{i}", 32))];
+        byte[][] coefficients = [.. Enumerable.Range(1, Threshold - 1).Select(i => Det($"coefficient{i}", 64))];
 
         vectors["shamir"] = new JsonObject
         {
@@ -58,29 +58,65 @@ public sealed class FileSharingVectorsTests
             ["shares"] = JsonList(Enumerable.Range(1, Count).Select(x => new JsonObject { ["index"] = x, ["value"] = Hex(ShamirShare(secret, coefficients, x)) })),
         };
 
-        byte[] oneSecret = Det("single", 32);
+        byte[] oneSecret = Det("single", 64);
         vectors["shamirThresholdOne"] = new JsonObject { ["secret"] = Hex(oneSecret), ["share"] = Hex(ShamirShare(oneSecret, [], 1)) };
 
-        byte[] key = Det("key", 32);
-        byte[] nonce = Det("nonce", 24);
+        // The combined HKDF on its own, with an odd-length input, a salt and an output longer than one block.
+        (byte[] InputKeyMaterial, byte[] Salt, byte[] Info, int Length)[] combinedHkdfCases =
+        [
+            (Det("combined-hkdf-ikm", 32), [], Det("combined-hkdf-info", 13), 64),
+            (Det("combined-hkdf-ikm-odd", 45), Det("combined-hkdf-salt", 21), [], 130),
+        ];
 
-        (string Label, byte[] Plaintext)[] aeadCases = [("data/file", Det("file-prefix", 32)), ("skey/share", Det("share", 101)), ("shared/data-key", Det("data-key-sealed", 81))];
+        vectors["combinedHkdf"] = JsonList(combinedHkdfCases.Select(v => new JsonObject
+        {
+            ["inputKeyMaterial"] = Hex(v.InputKeyMaterial),
+            ["salt"] = Hex(v.Salt),
+            ["info"] = Hex(v.Info),
+            ["output"] = Hex(CombinedHkdf.DeriveKey(v.InputKeyMaterial, v.Length, v.Salt, v.Info)),
+        }));
 
-        vectors["aead"] = JsonList(aeadCases
-            .Select(v =>
+        // Every layer of the cascade, including the split step for an odd-length secret and its HKDF salt and info, against fixed salts.
+        (byte[] Secret, byte[] KdfSalt, byte[] Info, byte[] Plaintext, byte[] AssociatedData)[] cascadeCases =
+        [
+            (Det("cascade-secret", 32), [], [], [], []),
+            (Det("cascade-secret-odd", 45), Det("cascade-kdf-salt", 23), Det("cascade-info", 37), Det("cascade-plaintext", 70), Det("cascade-aad", 19)),
+
+            // Long enough for the ZUC-256 layer's keystream to span several frames.
+            (Det("cascade-secret-long", 64), [], Det("cascade-info-long", 8), Det("cascade-plaintext-long", 4200), Det("cascade-aad-long", 5)),
+        ];
+
+        vectors["cascade"] = JsonList(cascadeCases
+            .Select((v, i) =>
             {
-                byte[] subkey = HKDF.DeriveKey(HashAlgorithmName.SHA512, key, 32, salt: [], info: [.. s_prefix, .. Ascii(v.Label), .. entry]);
+                byte[] salt = Det($"cascade-salt{i}", 32);
 
                 return new JsonObject
                 {
-                    ["key"] = Hex(key),
-                    ["entry"] = Hex(entry),
-                    ["label"] = v.Label,
-                    ["subkey"] = Hex(subkey),
-                    ["nonce"] = Hex(nonce),
+                    ["secret"] = Hex(v.Secret),
+                    ["kdfSalt"] = Hex(v.KdfSalt),
+                    ["info"] = Hex(v.Info),
+                    ["salt"] = Hex(salt),
+                    ["associatedData"] = Hex(v.AssociatedData),
                     ["plaintext"] = Hex(v.Plaintext),
-                    ["ciphertext"] = Hex(XAesEncrypt(subkey, nonce, v.Plaintext, [.. s_prefix, .. Ascii(v.Label), 0, .. entry])),
+                    ["message"] = Hex(CascadeEncrypt(v.Secret, v.KdfSalt, v.Info, salt, v.Plaintext, v.AssociatedData)),
                 };
+            }));
+
+        byte[] key = Det("key", 64);
+        byte[] salt = Det("salt", 32);
+
+        (string Label, byte[] Plaintext)[] aeadCases = [("data/file", Det("file-prefix", 32)), ("skey/share", Det("share", 133)), ("shared/data-key", Det("data-key-sealed", 113))];
+
+        vectors["aead"] = JsonList(aeadCases
+            .Select(v => new JsonObject
+            {
+                ["key"] = Hex(key),
+                ["entry"] = Hex(entry),
+                ["label"] = v.Label,
+                ["salt"] = Hex(salt),
+                ["plaintext"] = Hex(v.Plaintext),
+                ["ciphertext"] = Hex(CascadeEncrypt(key, [], [.. s_prefix, .. Ascii(v.Label), .. entry], salt, v.Plaintext, [.. s_prefix, .. Ascii(v.Label), 0, .. entry])),
             }));
 
         byte[] identityPrivate = Det("identity-private", 32);
@@ -89,8 +125,7 @@ public sealed class FileSharingVectorsTests
         using X25519DiffieHellman transport = X25519DiffieHellman.ImportPrivateKey(transportPrivate);
         byte[] identityKey = [0x05, .. identity.ExportPublicKey()];
         byte[] transportPublic = transport.ExportPublicKey();
-        byte[] recipientKeyId = SHA512.HashData(transportPublic)[..16];
-        byte[] ephemeral = Det("ephemeral", 32);
+        byte[] header = Det("header", 16 + 1600);
         byte[] requestNonce = Det("request-nonce", 16);
         const long RequestTimestamp = 1767225600;
         byte[] requestTimestamp = new byte[sizeof(long)];
@@ -99,7 +134,7 @@ public sealed class FileSharingVectorsTests
         const string Action = "share-get";
         byte[] dh = new byte[32];
         identity.DeriveRawSecretAgreement(transportPublic, dh);
-        byte[] authKey = HKDF.DeriveKey(HashAlgorithmName.SHA512, dh, 64, salt: [], info: [.. "MihuBot.Molly.Share.Auth.v1"u8, .. recipientKeyId, .. ephemeral, .. requestNonce, .. requestTimestamp, .. Ascii(Action)]);
+        byte[] authKey = CombinedHkdf.DeriveKey(dh, 64, salt: [], info: [.. "MihuBot.Molly.Share.Auth.v2"u8, .. header, .. requestNonce, .. requestTimestamp, .. Ascii(Action)]);
         byte[] macInput = [.. aci, .. identityKey];
         byte[] mac = HMACSHA512.HashData(authKey, macInput);
 
@@ -109,8 +144,7 @@ public sealed class FileSharingVectorsTests
             ["identityKey"] = Hex(identityKey),
             ["transportPrivateKey"] = Hex(transportPrivate),
             ["transportPublicKey"] = Hex(transportPublic),
-            ["recipientKeyId"] = Hex(recipientKeyId),
-            ["clientEphemeralPublicKey"] = Hex(ephemeral),
+            ["header"] = Hex(header),
             ["requestNonce"] = Hex(requestNonce),
             ["requestTimestamp"] = RequestTimestamp,
             ["action"] = Action,
@@ -124,8 +158,8 @@ public sealed class FileSharingVectorsTests
         byte[] recipientAci = Det("recipient-aci", 16), recipientKey = [0x05, .. Det("recipient-key", 32)];
         byte[] trusteeAci = Det("trustee-aci", 16), trusteeKey = [0x05, .. Det("trustee-key", 32)];
 
-        byte[] shareT = [1, .. Det("share-value", 32), .. entry, .. trusteeAci, .. trusteeKey, 2, 3, 5];
-        byte[][] objects = [.. ((int[])[52972, 121, 4145, 65580, 81]).Select((length, i) => Det($"object{i}", length))];
+        byte[] shareT = [1, .. Det("share-value", 64), .. entry, .. trusteeAci, .. trusteeKey, 2, 3, 5];
+        byte[][] objects = [.. ((int[])[52548, 241, 4145, 65668, 113]).Select((length, i) => Det($"object{i}", length))];
         const int Revision = 3;
         byte[] descriptor = [1, .. entry, .. U32(Revision), .. ownerAci, .. ownerKey, .. recipientAci, .. recipientKey, 32, .. objects.SelectMany(o => (byte[])[.. U32(o.Length), .. SHA512.HashData(o)])];
 
@@ -138,10 +172,10 @@ public sealed class FileSharingVectorsTests
         metadata = [.. metadata, .. new byte[4096 - metadata.Length]];
 
         const long StartedAt = 1_800_000_000;
-        byte[] shareTSenc = Det("share-t-senc", 141);
-        byte[] sealedValue = Det("sealed", 1395);
+        byte[] shareTSenc = Det("share-t-senc", 261);
+        byte[] sealedValue = Det("sealed", 1515);
         byte[] databaseKey = Det("database-key", 32);
-        byte[] serverKey = HKDF.DeriveKey(HashAlgorithmName.SHA512, databaseKey, 64, salt: [], info: [.. s_prefix, .. "server-key"u8]);
+        byte[] serverKey = CombinedHkdf.DeriveKey(databaseKey, 64, salt: [], info: [.. s_prefix, .. "server-key"u8]);
         byte[] partyInput = [.. s_prefix, .. "party"u8, .. trusteeAci, .. trusteeKey];
 
         vectors["codec"] = new JsonObject
@@ -153,7 +187,7 @@ public sealed class FileSharingVectorsTests
             ["recipientKey"] = Hex(recipientKey),
             ["trusteeAci"] = Hex(trusteeAci),
             ["trusteeKey"] = Hex(trusteeKey),
-            ["shareT"] = new JsonObject { ["value"] = Hex(Det("share-value", 32)), ["index"] = 2, ["threshold"] = 3, ["count"] = 5, ["encoded"] = Hex(shareT) },
+            ["shareT"] = new JsonObject { ["value"] = Hex(Det("share-value", 64)), ["index"] = 2, ["threshold"] = 3, ["count"] = 5, ["encoded"] = Hex(shareT) },
             ["descriptor"] = new JsonObject
             {
                 ["revision"] = Revision,
@@ -209,14 +243,11 @@ public sealed class FileSharingVectorsTests
         return [.. output.Take(length)];
     }
 
-    /// <summary>XAES-256-GCM with an explicit nonce, as <c>nonce || ciphertext || tag</c>.</summary>
-    private static byte[] XAesEncrypt(byte[] key, byte[] nonce, byte[] plaintext, byte[] associatedData)
+    /// <summary><see cref="CascadeAead"/> with an explicit message salt, as <c>salt || ciphertext || mac</c>.</summary>
+    private static byte[] CascadeEncrypt(byte[] key, byte[] kdfSalt, byte[] info, byte[] salt, byte[] plaintext, byte[] associatedData)
     {
-        using var aead = new XAesGcm(key);
-        byte[] ciphertext = new byte[plaintext.Length];
-        byte[] tag = new byte[XAesGcm.TagSizeInBytes];
-        aead.Encrypt(nonce, plaintext, ciphertext, tag, associatedData);
-        return [.. nonce, .. ciphertext, .. tag];
+        using var aead = CascadeAead.DeriveFrom(key, kdfSalt, info);
+        return aead.Encrypt(plaintext, associatedData, salt);
     }
 
     private static int GfMul(int a, int b)

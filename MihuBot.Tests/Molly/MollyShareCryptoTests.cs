@@ -105,7 +105,7 @@ public sealed class MollyShareCryptoTests
     [InlineData(32, 32)]
     public void Shamir_AnyThresholdSubsetReconstructs(int threshold, int count)
     {
-        byte[] secret = RandomNumberGenerator.GetBytes(32);
+        byte[] secret = RandomNumberGenerator.GetBytes(MollyShareCrypto.KeyLength);
         (byte Index, byte[] Value)[] shares = MollyShamir.Split(secret, threshold, count);
 
         Assert.Equal(secret, MollyShamir.Combine(shares[..threshold]));
@@ -135,21 +135,16 @@ public sealed class MollyShareCryptoTests
             byte[] key = Hex(vector, "key");
             byte[] entry = Hex(vector, "entry");
             string label = vector.GetProperty("label").GetString()!;
-            byte[] nonce = Hex(vector, "nonce");
+            byte[] salt = Hex(vector, "salt");
             byte[] plaintext = Hex(vector, "plaintext");
             byte[] ciphertext = Hex(vector, "ciphertext");
 
-            byte[] subkey = new byte[32];
-            MollyShareCrypto.DeriveSubkey(key, label, entry, subkey);
-            Assert.Equal(Hex(vector, "subkey"), subkey);
-
-            byte[] encrypted = new byte[plaintext.Length + 16];
-            using (var aead = new XAesGcm(subkey))
+            using (CascadeAead aead = MollyShareCrypto.CreateAead(key, label, entry))
             {
-                aead.Encrypt(nonce, plaintext, encrypted.AsSpan(0, plaintext.Length), encrypted.AsSpan(plaintext.Length), MollyShareCrypto.GetAssociatedData(label, entry));
+                Assert.Equal(ciphertext, aead.Encrypt(plaintext, MollyShareCrypto.GetAssociatedData(label, entry), salt));
             }
 
-            Assert.Equal(ciphertext, nonce.Concat(encrypted).ToArray());
+            Assert.Equal(plaintext.Length + MollyShareCrypto.AeadOverhead, ciphertext.Length);
             Assert.True(MollyShareCrypto.TryDecrypt(key, label, entry, ciphertext, out byte[]? decrypted));
             Assert.Equal(plaintext, decrypted);
 
@@ -159,21 +154,34 @@ public sealed class MollyShareCryptoTests
     }
 
     [Fact]
+    public void AtRestFields_UseTheCascade_BoundToTheirEntryAndField()
+    {
+        using CascadeAead atRest = MollyShareCrypto.CreateAtRestAead(RandomNumberGenerator.GetBytes(MollyShareCrypto.ServerKeyLength));
+        byte[] entry = RandomNumberGenerator.GetBytes(MollyShareCodec.EntryLength);
+        byte[] field = [4];
+
+        byte[] stored = MollyShareCrypto.EncryptAtRest(atRest, entry, field, "stored"u8);
+        Assert.Equal("stored"u8.Length + CascadeAead.OverheadInBytes, stored.Length);
+        Assert.Equal("stored"u8.ToArray(), MollyShareCrypto.DecryptAtRest(atRest, entry, field, stored));
+        Assert.Throws<CryptographicException>(() => MollyShareCrypto.DecryptAtRest(atRest, entry, [5], stored));
+        Assert.Throws<CryptographicException>(() => MollyShareCrypto.DecryptAtRest(atRest, [.. entry[..15], (byte)(entry[15] ^ 1)], field, stored));
+    }
+
+    [Fact]
     public void Vectors_RequestAuth()
     {
         JsonElement vector = s_vectors.GetProperty("requestAuth");
 
         using X25519DiffieHellman identity = X25519DiffieHellman.ImportPrivateKey(Hex(vector, "identityPrivateKey"));
         Assert.Equal(Hex(vector, "identityKey"), new byte[] { 0x05 }.Concat(identity.ExportPublicKey()).ToArray());
-        Assert.Equal(Hex(vector, "recipientKeyId"), MollyTestEnvelope.GetRecipientKeyId(Hex(vector, "transportPublicKey")));
 
         byte[] dh = new byte[32];
         identity.DeriveRawSecretAgreement(Hex(vector, "transportPublicKey"), dh);
         Assert.Equal(Hex(vector, "dh"), dh);
 
-        var exchange = new MollyExchangeContext(new MollyPublicKeyId(Hex(vector, "recipientKeyId")), Hex(vector, "clientEphemeralPublicKey"), Hex(vector, "requestNonce"), vector.GetProperty("requestTimestamp").GetInt64(), TimeSpan.Zero);
+        var exchange = new MollyExchangeContext(Hex(vector, "header"), Hex(vector, "requestNonce"), vector.GetProperty("requestTimestamp").GetInt64(), TimeSpan.Zero);
         string action = vector.GetProperty("action").GetString()!;
-        byte[] mac = MollyShareCrypto.ComputeRequestMac(dh, exchange.RecipientKeyId.AsSpan(), exchange.ClientEphemeralPublicKey, exchange.RequestNonce, exchange.RequestTimestamp, action, Hex(vector, "aci"), Hex(vector, "identityKey"));
+        byte[] mac = MollyShareCrypto.ComputeRequestMac(dh, exchange.Header, exchange.RequestNonce, exchange.RequestTimestamp, action, Hex(vector, "aci"), Hex(vector, "identityKey"));
         Assert.Equal(Hex(vector, "mac"), mac);
 
         Assert.True(MollyShareCrypto.VerifyRequestMac(dh, exchange, action, Hex(vector, "aci"), Hex(vector, "identityKey"), mac));
@@ -241,9 +249,9 @@ public sealed class MollyShareCryptoTests
     [Fact]
     public void Codec_ObjectSizesMatchTheContract()
     {
-        Assert.Equal(101, MollyShareCodec.ShareTLength);
-        Assert.Equal(1652, MollyShareCodec.SlotLength);
-        Assert.Equal(52883, MollyShareCodec.ManifestLength);
+        Assert.Equal(133, MollyShareCodec.ShareTLength);
+        Assert.Equal(1636, MollyShareCodec.SlotLength);
+        Assert.Equal(52371, MollyShareCodec.ManifestLength);
         Assert.Equal(460, MollyShareCodec.DescriptorLength);
     }
 
@@ -313,7 +321,7 @@ public sealed class MollyShareCryptoTests
         var share = new MollyTestShare(owner, recipient, [first, second], 2);
         Assert.True(MollyShareCodec.TryParseDescriptor(share.Descriptor, out MollyShareDescriptor? descriptor));
 
-        byte[] Slot(MollyTestIdentity identity, int index) => MollyShareTestEncoding.Slot(identity.Aci, identity.Key, index, new byte[1395], new byte[64]);
+        byte[] Slot(MollyTestIdentity identity, int index) => MollyShareTestEncoding.Slot(identity.Aci, identity.Key, index, new byte[1515], new byte[64]);
         byte[] Valid() => Manifest(share.Entry, 2, [Slot(first, 1), Slot(second, 2)]);
 
         Assert.True(MollyShareCodec.TryParseManifest(Valid(), descriptor, out MollyShareManifest? manifest));
@@ -333,8 +341,8 @@ public sealed class MollyShareCryptoTests
         Assert.False(MollyShareCodec.TryParseManifest(Manifest(share.Entry, 1, [Slot(first, 1), Slot(recipient, 2)]), descriptor, out _));
         Assert.False(MollyShareCodec.TryParseManifest(Mutate(Valid(), slotsOffset + 16, 0x06), descriptor, out _));
         Assert.False(MollyShareCodec.TryParseManifest(Mutate(Valid(), slotsOffset + 16 + 33 + 1 + 1, 0x72), descriptor, out _));
-        Assert.False(MollyShareCodec.TryParseManifest(Mutate(Valid(), slotsOffset + 16 + 33 + 3 + 1395, 1), descriptor, out _));
-        Assert.False(MollyShareCodec.TryParseManifest(Mutate(Valid(), slotsOffset + (5 * 1652) + 100, 1), descriptor, out _));
+        Assert.False(MollyShareCodec.TryParseManifest(Mutate(Valid(), slotsOffset + 16 + 33 + 3 + 1515, 1), descriptor, out _));
+        Assert.False(MollyShareCodec.TryParseManifest(Mutate(Valid(), slotsOffset + (5 * 1636) + 100, 1), descriptor, out _));
     }
 
     [Fact]
@@ -345,23 +353,23 @@ public sealed class MollyShareCryptoTests
         Assert.True(MollyShareCodec.TryParseEntry([.. new byte[15], 1], out _));
 
         byte[] entry = RandomNumberGenerator.GetBytes(16);
-        byte[] approve = ApproveBody(entry, 1, new byte[141], new byte[64]);
+        byte[] approve = ApproveBody(entry, 1, new byte[261], new byte[64]);
         Assert.True(MollyShareCodec.TryParseApprove(approve, out _));
         Assert.False(MollyShareCodec.TryParseApprove([.. approve, 0], out _));
         Assert.False(MollyShareCodec.TryParseApprove(Mutate(approve, 16 + 8 + 3, 140), out _));
 
-        byte[] start = StartBody(entry, new byte[52923]);
+        byte[] start = StartBody(entry, new byte[52499]);
         Assert.True(MollyShareCodec.TryParseStart(start, out _));
         Assert.False(MollyShareCodec.TryParseStart(start[..^1], out _));
         Assert.False(MollyShareCodec.TryParseStart(Zero(start, 0, 16), out _));
 
-        byte[] shareT = ShareT(new byte[32], entry, new byte[16], [0x05, .. new byte[32]], 1, 1, 1);
+        byte[] shareT = ShareT(new byte[MollyShareCrypto.KeyLength], entry, new byte[16], [0x05, .. new byte[32]], 1, 1, 1);
         Assert.True(MollyShareCodec.TryParseShareT(shareT, out _));
         Assert.False(MollyShareCodec.TryParseShareT(Mutate(shareT, 0, 2), out _));
-        Assert.False(MollyShareCodec.TryParseShareT(Mutate(shareT, 1 + 32 + 16 + 16, 0x04), out _));
-        Assert.False(MollyShareCodec.TryParseShareT(Mutate(shareT, 98, 2), out _));
-        Assert.False(MollyShareCodec.TryParseShareT(Mutate(shareT, 98, 0), out _));
-        Assert.False(MollyShareCodec.TryParseShareT(Mutate(shareT, 99, 2), out _));
+        Assert.False(MollyShareCodec.TryParseShareT(Mutate(shareT, 1 + 64 + 16 + 16, 0x04), out _));
+        Assert.False(MollyShareCodec.TryParseShareT(Mutate(shareT, 130, 2), out _));
+        Assert.False(MollyShareCodec.TryParseShareT(Mutate(shareT, 130, 0), out _));
+        Assert.False(MollyShareCodec.TryParseShareT(Mutate(shareT, 131, 2), out _));
     }
 
     [Fact]
@@ -377,7 +385,7 @@ public sealed class MollyShareCryptoTests
         Assert.True(protector.TryDeriveShareAgreement(exchange, identityPublicKey, shared));
 
         byte[] expected = new byte[32];
-        identity.PrivateKey.DeriveRawSecretAgreement(Convert.FromBase64String(protector.GetTransportKey().PublicKey), expected);
+        identity.PrivateKey.DeriveRawSecretAgreement(Convert.FromBase64String(protector.GetTransportKey().PublicKey).AsSpan(0, MollyHybridKem.X25519KeyLength), expected);
         Assert.Equal(expected, shared);
 
         Assert.False(protector.TryDeriveShareAgreement(client.NewExchange(MollyTestKeys.TransportPublicKeyBytes), identityPublicKey, shared));

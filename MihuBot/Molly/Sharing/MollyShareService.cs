@@ -10,6 +10,7 @@ using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Logging;
 using MihuBot.Configuration;
 using MihuBot.DB;
+using MihuBot.Helpers.Crypto;
 using MihuBot.Molly.Api;
 
 #nullable enable
@@ -77,16 +78,20 @@ public sealed class MollyShareService
     private readonly MollyService _molly;
     private readonly MollyRequestProtector _protector;
     private readonly byte[] _serverKey;
+    private readonly CascadeAead _atRestAead;
+
     private readonly EntryLocks _entryLocks = new();
 
     /// <param name="discordLogger">Null in tests, which drive <see cref="RunMaintenanceAsync"/> explicitly.</param>
-    public MollyShareService(IDbContextFactory<MollyDbContext> db, ILogger<MollyShareService> logger, MollyService molly, MollyRequestProtector protector, IConfiguration configuration, Logger? discordLogger = null)
+    public MollyShareService(IDbContextFactory<MollyDbContext> db, ILogger<MollyShareService> logger, MollyService molly, MollyRequestProtector protector, MollyDatabaseKeys databaseKeys, Logger? discordLogger = null)
     {
         _db = db;
         _logger = logger;
         _molly = molly;
         _protector = protector;
-        _serverKey = MollyShareCrypto.DeriveServerKey(Convert.FromBase64String(configuration[OptionalFeatures.MollyDatabaseKeyName]!));
+
+        _serverKey = MollyShareCrypto.DeriveServerKey(databaseKeys.Current);
+        _atRestAead = MollyShareCrypto.CreateAtRestAead(_serverKey);
 
         if (discordLogger is not null)
         {
@@ -108,7 +113,7 @@ public sealed class MollyShareService
     public async Task<MollyApiResponse> ExecuteAsync(string action, MollyShareRequest request, MollyExchangeContext exchange, CancellationToken cancellationToken)
     {
         if (!IsShareAction(action) ||
-            !MollyService.TryDecodeBase64(request.Body, 0, MollyServiceExtensions.MaxRequestBodyLength, out byte[] body))
+            !Base64Helpers.TryDecodeBase64(request.Body, 0, MollyServiceExtensions.MaxRequestBodyLength, out byte[] body))
         {
             return Invalid();
         }
@@ -179,10 +184,10 @@ public sealed class MollyShareService
         partyHash = null;
 
         if (identity is null ||
-            !MollyService.TryDecodeBase64(identity.Aci, MollyShareCodec.AciLength, out byte[] aci) ||
-            !MollyService.TryDecodeBase64(identity.IdentityKey, MollyShareCodec.IdentityKeyLength, out byte[] identityKey) ||
+            !Base64Helpers.TryDecodeBase64(identity.Aci, MollyShareCodec.AciLength, out byte[] aci) ||
+            !Base64Helpers.TryDecodeBase64(identity.IdentityKey, MollyShareCodec.IdentityKeyLength, out byte[] identityKey) ||
             !MollyShareCodec.IsIdentityKey(identityKey) ||
-            !MollyService.TryDecodeBase64(identity.Mac, MollyShareCrypto.MacLength, out byte[] mac))
+            !Base64Helpers.TryDecodeBase64(identity.Mac, MollyShareCrypto.MacLength, out byte[] mac))
         {
             return false;
         }
@@ -1336,16 +1341,16 @@ public sealed class MollyShareService
     }
 
     private byte[] EncryptAtRest(byte[] entry, EntryField field, ReadOnlySpan<byte> plaintext) =>
-        MollyShareCrypto.EncryptAtRest(_serverKey, entry, [(byte)field], plaintext);
+        MollyShareCrypto.EncryptAtRest(_atRestAead, entry, [(byte)field], plaintext);
 
     private byte[] EncryptAtRest(byte[] entry, TrusteeField field, int slot, ReadOnlySpan<byte> plaintext) =>
-        MollyShareCrypto.EncryptAtRest(_serverKey, entry, TrusteeFieldId(field, slot), plaintext);
+        MollyShareCrypto.EncryptAtRest(_atRestAead, entry, TrusteeFieldId(field, slot), plaintext);
 
     private byte[] DecryptAtRest(byte[] entry, EntryField field, byte[] ciphertext) =>
-        MollyShareCrypto.DecryptAtRest(_serverKey, entry, [(byte)field], ciphertext);
+        MollyShareCrypto.DecryptAtRest(_atRestAead, entry, [(byte)field], ciphertext);
 
     private byte[] DecryptAtRest(byte[] entry, TrusteeField field, int slot, byte[] ciphertext) =>
-        MollyShareCrypto.DecryptAtRest(_serverKey, entry, TrusteeFieldId(field, slot), ciphertext);
+        MollyShareCrypto.DecryptAtRest(_atRestAead, entry, TrusteeFieldId(field, slot), ciphertext);
 
     /// <summary><c>field || slot (BE16)</c>: trustee fields bind their slot, so they can't be swapped between slots.</summary>
     private static byte[] TrusteeFieldId(TrusteeField field, int slot)

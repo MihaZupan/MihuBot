@@ -19,10 +19,12 @@ public sealed class MollyServiceRegistrationTests
     [Fact]
     public void AddMollyServices_RegistersEverythingTheEndpointsNeed()
     {
+        using var directory = new TempDirectory();
         var services = new ServiceCollection();
+        services.AddLogging();
         services.AddSingleton(Configuration(
-            ("Molly:DatabaseKey", MollyTestKeys.DatabaseKey),
-            ("Molly:TransportPrivateKey", MollyTestKeys.TransportPrivateKey)));
+            ("Molly:Enabled", "true"),
+            ("Molly:KeyDirectory", directory.Path)));
         services.AddMollyServices();
 
         using ServiceProvider provider = services.BuildServiceProvider();
@@ -30,6 +32,8 @@ public sealed class MollyServiceRegistrationTests
 
         Assert.NotNull(provider.GetService<MollyRateLimiter>());
         Assert.NotNull(provider.GetService<MollyRequestProtector>());
+        Assert.Same(provider.GetRequiredService<MollyKeyStore>().DatabaseKeys, provider.GetService<MollyDatabaseKeys>());
+        Assert.True(File.Exists(Path.Combine(directory.Path, MollyKeyStore.FileName)));
 
         // These also need a database and loggers, so only their registration is checked.
         Assert.True(isService.IsService(typeof(MollyService)));
@@ -42,7 +46,7 @@ public sealed class MollyServiceRegistrationTests
     [InlineData(true)]
     public void ConfiguredDiscoveryKeys_AllAuthenticateDiscovery_AndAdvertiseTheLastKey(bool reverseOrder)
     {
-        string[] privateKeys = [MollyTestKeys.TransportPrivateKey, MollyTestKeys.OtherTransportPrivateKey];
+        byte[][] privateKeys = [MollyTestKeys.TransportPrivateKeyBytes, MollyTestKeys.OtherTransportPrivateKeyBytes];
         byte[][] publicKeys = [MollyTestKeys.TransportPublicKeyBytes, MollyTestKeys.OtherTransportPublicKeyBytes];
 
         if (reverseOrder)
@@ -51,8 +55,7 @@ public sealed class MollyServiceRegistrationTests
             Array.Reverse(publicKeys);
         }
 
-        using var server = new MollyRequestProtector(Configuration(
-            (OptionalFeatures.MollyTransportPrivateKeyName, $" {privateKeys[0]} , {privateKeys[1]} ")));
+        using var server = new MollyRequestProtector(() => privateKeys);
 
         foreach (byte[] publicKey in publicKeys)
         {
@@ -61,7 +64,7 @@ public sealed class MollyServiceRegistrationTests
             byte[] response = server.EncryptResponse(new MollyApiResponse { Status = "ok", Data = server.GetTransportKey() }, responseKey, exchange);
             CryptographicOperations.ZeroMemory(responseKey);
             var data = bootstrap.DecryptResponse(response).GetProperty("data");
-            Assert.Equal(Convert.ToBase64String(publicKeys[^1]), data.GetProperty("discoveryPublicKey").GetString());
+            Assert.Equal(Convert.ToBase64String(publicKeys[^1]), data.GetProperty("discoveryBundle").GetString());
             Assert.Equal(server.GetTransportKey().PublicKey, data.GetProperty("publicKey").GetString());
             Assert.DoesNotContain(Convert.FromBase64String(data.GetProperty("publicKey").GetString()!), publicKeys);
             Assert.False(server.TryDecryptRequest(bootstrap.EncryptRequest("ping"), out _, out _, out _));
@@ -74,25 +77,24 @@ public sealed class MollyServiceRegistrationTests
     }
 
     [Theory]
-    [InlineData("not-base64", typeof(FormatException))]
-    [InlineData("", typeof(ArgumentOutOfRangeException))]
-    [InlineData("AA==", typeof(ArgumentOutOfRangeException))]
-    public void ConfiguredDiscoveryKeys_RejectAnyInvalidEntry(string invalidKey, Type exceptionType)
+    [InlineData(0)]
+    [InlineData(32)]
+    [InlineData(MollyHybridKem.PrivateKeyLength + 1)]
+    public void DiscoveryKeys_RejectAnyInvalidEntry(int invalidKeyLength)
     {
-        IConfiguration configuration = Configuration(
-            (OptionalFeatures.MollyTransportPrivateKeyName, $"{MollyTestKeys.TransportPrivateKey},{invalidKey}"));
+        byte[][] privateKeys = [MollyTestKeys.TransportPrivateKeyBytes, new byte[invalidKeyLength]];
 
-        Assert.Throws(exceptionType, () => new MollyRequestProtector(configuration));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MollyRequestProtector(() => privateKeys));
     }
 
     [Fact]
     public void RemovingADiscoveryKey_RejectsItsClients_AndRetainsTheLatestPin()
     {
-        using var original = new MollyRequestProtector(Configuration(
-            (OptionalFeatures.MollyTransportPrivateKeyName, $"{MollyTestKeys.TransportPrivateKey},{MollyTestKeys.OtherTransportPrivateKey}")));
-        byte[] latestPublicKey = Convert.FromBase64String(original.GetTransportKey().DiscoveryPublicKey);
-        using var restarted = new MollyRequestProtector(Configuration(
-            (OptionalFeatures.MollyTransportPrivateKeyName, MollyTestKeys.OtherTransportPrivateKey)));
+        byte[][] both = [MollyTestKeys.TransportPrivateKeyBytes, MollyTestKeys.OtherTransportPrivateKeyBytes];
+        byte[][] latest = [MollyTestKeys.OtherTransportPrivateKeyBytes];
+        using var original = new MollyRequestProtector(() => both);
+        byte[] latestPublicKey = Convert.FromBase64String(original.GetTransportKey().DiscoveryBundle!);
+        using var restarted = new MollyRequestProtector(() => latest);
         using var oldClient = new MollyTestEnvelope();
         using var updatedClient = new MollyTestEnvelope(latestPublicKey);
 
@@ -116,13 +118,9 @@ public sealed class MollyServiceRegistrationTests
     }
 
     [Fact]
-    public void TheFeature_IsEnabled_WhenBothKeysAreConfigured()
+    public void TheFeature_IsEnabled_ByItsFlag()
     {
-        IConfiguration configuration = Configuration(
-            ("Molly:DatabaseKey", "key"),
-            ("Molly:TransportPrivateKey", "secret"));
-
-        Assert.True(configuration.IsConfigured(OptionalFeatures.Molly));
+        Assert.True(Configuration(("Molly:Enabled", "true")).IsConfigured(OptionalFeatures.Molly));
     }
 
     [Fact]
@@ -133,22 +131,20 @@ public sealed class MollyServiceRegistrationTests
 
     [Theory]
     [InlineData("Molly:DatabaseKey")]
-    [InlineData("Molly:TransportPrivateKey")]
-    public void TheFeature_IsDisabled_WhenAKeyIsMissing(string configuredKey)
+    [InlineData("Molly:KeyDirectory")]
+    public void TheFeature_IsDisabled_WithoutItsFlag(string configuredKey)
     {
-        // Both keys are required - a half configured deployment must not serve the API.
+        // Legacy keys and the key directory alone don't enable it.
         Assert.False(Configuration((configuredKey, "value")).IsConfigured(OptionalFeatures.Molly));
     }
 
     [Theory]
     [InlineData("")]
     [InlineData("   ")]
-    public void TheFeature_IsDisabled_WhenAKeyIsBlank(string value)
+    [InlineData("false")]
+    [InlineData("False")]
+    public void TheFeature_IsDisabled_WhenTheFlagIsBlankOrFalse(string value)
     {
-        IConfiguration configuration = Configuration(
-            ("Molly:DatabaseKey", "key"),
-            ("Molly:TransportPrivateKey", value));
-
-        Assert.False(configuration.IsConfigured(OptionalFeatures.Molly));
+        Assert.False(Configuration(("Molly:Enabled", value)).IsConfigured(OptionalFeatures.Molly));
     }
 }

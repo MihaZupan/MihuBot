@@ -11,7 +11,7 @@ public sealed class MollyDashboardLoginTests(MollyServiceFixture fixture) : ICla
     public async Task DashboardLinks_RequireOptIn_AndExpireAfterFiveMinutes()
     {
         var time = new FakeTimeProvider();
-        MollyService service = fixture.CreateService(MollyTestKeys.DatabaseKey, MollyTestKeys.TransportPrivateKey, timeProvider: time);
+        MollyService service = fixture.CreateService(MollyTestKeys.DatabaseKey, timeProvider: time);
         MollyLoginResult login = await fixture.LoginAsync(MollyTestKeys.NewKeyHash(), service);
         Guid id = fixture.Unprotect(login.ProtectedId);
         await service.AssociateAsync(login.ProtectedId, "device");

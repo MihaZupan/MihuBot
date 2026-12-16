@@ -278,10 +278,7 @@ public sealed class MollyShareMaintenanceTests(MollyServiceFixture fixture) : Mo
         });
 
         var factory = new PooledDbContextFactory<MollyDbContext>(new DbContextOptionsBuilder<MollyDbContext>().UseSqlite(connectionString).AddInterceptors(interceptor).Options);
-        IConfiguration configuration = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["Molly:DatabaseKey"] = MollyTestKeys.DatabaseKey })
-            .Build();
-        var client = new MollyShareTestClient(new MollyShareService(factory, NullLogger<MollyShareService>.Instance, _fixture.Service, _protector, configuration), _protector);
+        var client = new MollyShareTestClient(new MollyShareService(factory, NullLogger<MollyShareService>.Instance, _fixture.Service, _protector, new MollyDatabaseKeys(MollyTestKeys.DatabaseKeyBytes)), _protector);
 
         JsonElement response = await client.SendAsync(owner.Session, MollyApiActions.ShareSync, []);
         await interceptor.Write!;

@@ -53,7 +53,7 @@ public sealed class MollyAttestationTests : IClassFixture<MollyServiceFixture>
 
         var attestation = new MollyAttestationService([MollyTestPki.App], anchors ?? MollyTestPki.Instance.TrustAnchors, revocations, Microsoft.Extensions.Logging.Abstractions.NullLogger<MollyAttestationService>.Instance, time);
 
-        return (_fixture.CreateService(MollyTestKeys.DatabaseKey, MollyTestKeys.TransportPrivateKey, attestation), time, revocations);
+        return (_fixture.CreateService(MollyTestKeys.DatabaseKey, attestation), time, revocations);
     }
 
     [Theory]
@@ -572,7 +572,7 @@ public sealed class MollyAttestationTests : IClassFixture<MollyServiceFixture>
         };
 
         // Both signers are allowed, so only the pin can reject the change.
-        MollyService service = _fixture.CreateService(MollyTestKeys.DatabaseKey, MollyTestKeys.TransportPrivateKey,
+        MollyService service = _fixture.CreateService(MollyTestKeys.DatabaseKey,
             _fixture.CreateAttestationService(apps: [MollyTestPki.App, new MollyAttestationApp(MollyTestPki.PackageName, SHA256.HashData("rotated"u8))]));
 
         AssertLocked(await LoginAsync(keyHash, device, new MollyTestProofOptions { Fresh = modify }, service), expected);
@@ -589,7 +589,7 @@ public sealed class MollyAttestationTests : IClassFixture<MollyServiceFixture>
     [InlineData("org.example.other", 20, false)]
     public async Task WithoutAnAllowList_OnlyTheAppIdentityFormatIsChecked(string packageName, int digestLength, bool accepted)
     {
-        MollyService service = _fixture.CreateService(MollyTestKeys.DatabaseKey, MollyTestKeys.TransportPrivateKey, _fixture.CreateAttestationService(apps: []));
+        MollyService service = _fixture.CreateService(MollyTestKeys.DatabaseKey, _fixture.CreateAttestationService(apps: []));
         string keyHash = MollyTestKeys.NewKeyHash();
         var device = new MollyTestDevice(packageName: packageName, signatureDigest: RandomNumberGenerator.GetBytes(digestLength));
 
@@ -732,7 +732,7 @@ public sealed class MollyAttestationTests : IClassFixture<MollyServiceFixture>
     public async Task MissingRevocationData_AllowsNothing()
     {
         var revocations = MollyServiceFixture.CreateRevocations(Path.Combine(Path.GetTempPath(), $"molly-revocations-{Guid.NewGuid():N}.json"));
-        MollyService service = _fixture.CreateService(MollyTestKeys.DatabaseKey, MollyTestKeys.TransportPrivateKey, _fixture.CreateAttestationService(revocations: revocations));
+        MollyService service = _fixture.CreateService(MollyTestKeys.DatabaseKey, _fixture.CreateAttestationService(revocations: revocations));
         string keyHash = MollyTestKeys.NewKeyHash();
         var device = new MollyTestDevice();
         Guid id = _fixture.Unprotect((await LoginAsync(keyHash, device)).ProtectedId);
@@ -1070,7 +1070,7 @@ public sealed class MollyAttestationTests : IClassFixture<MollyServiceFixture>
     public void Transcript_MatchesTheDocumentedVector()
     {
         // Mirrors the example in Attestation/README.md, so client implementations can check their encoding.
-        var exchange = new MollyExchangeContext(new MollyPublicKeyId(Enumerable.Repeat((byte)0x11, 16).ToArray()), Enumerable.Repeat((byte)0x22, 32).ToArray(), Enumerable.Range(0, 16).Select(i => (byte)i).ToArray(), 1767225600, TimeSpan.Zero);
+        var exchange = new MollyExchangeContext([.. Enumerable.Repeat((byte)0x11, 16), .. Enumerable.Repeat((byte)0x22, MollyHybridKem.CiphertextLength)], Enumerable.Range(0, 16).Select(i => (byte)i).ToArray(), 1767225600, TimeSpan.Zero);
 
         byte[] transcript = MollyAttestationTranscript.Build(
             MollyAttestationMode.Strict,
@@ -1084,13 +1084,13 @@ public sealed class MollyAttestationTests : IClassFixture<MollyServiceFixture>
 
         Assert.Equal(DocumentedChallenge, Convert.ToHexString(MollyAttestationTranscript.Challenge(exchange)));
         Assert.Equal(Convert.ToHexString("MihuBot.Molly.Attestation"u8), Convert.ToHexString(transcript.AsSpan(4, 25)));
-        Assert.Equal(4 * 11 + 25 + 1 + 6 + 16 + 32 + 32 + 2 * 64 + 3 * 64, transcript.Length);
+        Assert.Equal(4 * 10 + 25 + 1 + 6 + MollyRequestProtector.HeaderLength + 32 + 2 * 64 + 3 * 64, transcript.Length);
         Assert.Equal(DocumentedTranscriptSha512, Convert.ToHexString(SHA512.HashData(transcript)));
     }
 
-    private const string DocumentedChallenge = "41476627A09EBEAC196615C15DFBC0C36C62B89F46C9CBC63FDBA5CC46DDE65F26E0C24B079B70C259AAEDC83FA62C2D2E1256479B3A8120743CE5EECDC102E0";
+    private const string DocumentedChallenge = "863126A04F844D8D73B77513337053C77F6E4E08B5F8B4D6B4FF720E24321C3A1420CDC901224D0195315FCFB1E7ABC874710A7181906B90503A2FE4F2BFC74E";
 
-    private const string DocumentedTranscriptSha512 = "51CC23F02A83400EF21A1E8984E573DD091AF68DF35ED531CA7721381AEC4DC09D0C7EE39B1D651562901F1793D252293D7C2C526B52AD7CC0518BF209A34891";
+    private const string DocumentedTranscriptSha512 = "E2E68471C8C577BE7A3E0D3AC1C1864DE0C84F5785B907263CD54AD3B75027CE3B0F95F4958B270F788C7BDB74D63F5B03027D270870CB5473C945BD706F4E80";
 
     private static byte[] RevocationList(string serial, string status) =>
         System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { entries = new Dictionary<string, object> { [serial] = new { status } } });

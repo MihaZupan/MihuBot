@@ -1,7 +1,9 @@
+using System.Buffers.Text;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
 using MihuBot.Configuration;
+using MihuBot.Helpers.Crypto;
 using MihuBot.Molly;
 using MihuBot.Molly.Alerts;
 using MihuBot.Molly.Attestation;
@@ -100,27 +102,45 @@ public sealed class MollyServiceTests : IClassFixture<MollyServiceFixture>
         Assert.NotNull(entry.EncryptedServerHmac);
         Assert.False(entry.EncryptedServerHmac.AsSpan().IndexOf(result.ServerHmac!) >= 0, "The server HMAC must not be stored unencrypted.");
 
-        // The nonce is stored inline, ahead of the ciphertext, and the tag trails it.
-        Assert.Equal(24 + 64 + 16, entry.EncryptedServerHmac.Length);
+        // The salt is stored inline, ahead of the ciphertext, and the layer tags add to its length.
+        Assert.Equal(CascadeAead.OverheadInBytes + 64, entry.EncryptedServerHmac.Length);
     }
 
     [Fact]
-    public async Task EncryptedValues_UseAFreshNonceEachTime()
+    public void LegacyXAesGcmFields_AreStillDecrypted()
+    {
+        var entry = new MollyDbEntry { Id = Guid.NewGuid() };
+        byte[] associatedData = [.. entry.Id.ToByteArray(), 3]; // EncryptedField.DeviceStatus
+        byte[] key = HMACSHA512.HashData(MollyTestKeys.DatabaseKeyBytes, entry.Id.ToByteArray())[..32];
+
+        using (var legacyAead = new XAesGcm(key))
+        {
+            entry.EncryptedDeviceStatus = legacyAead.Encrypt("""{"BatteryLevel":42,"AppVersion":"1.0"}"""u8, associatedData);
+        }
+
+        Assert.Equal(new MollyDeviceStatus(BatteryLevel: 42, AppVersion: "1.0"), Molly.TryDecryptDeviceStatus(entry));
+
+        entry.EncryptedDeviceStatus[^1] ^= 0x01;
+        Assert.Equal(new MollyDeviceStatus(), Molly.TryDecryptDeviceStatus(entry));
+    }
+
+    [Fact]
+    public async Task EncryptedValues_UseAFreshSaltEachTime()
     {
         MollyLoginResult first = await RegisterAsync();
         MollyLoginResult second = await RegisterAsync();
 
-        byte[] firstNonce = (await _fixture.GetEntryAsync(IdOf(first))).EncryptedServerHmac![..24];
-        byte[] secondNonce = (await _fixture.GetEntryAsync(IdOf(second))).EncryptedServerHmac![..24];
+        byte[] firstNonce = (await _fixture.GetEntryAsync(IdOf(first))).EncryptedServerHmac![..32];
+        byte[] secondNonce = (await _fixture.GetEntryAsync(IdOf(second))).EncryptedServerHmac![..32];
 
         Assert.NotEqual(firstNonce, secondNonce);
 
-        // Re-associating the same entry has to produce a different nonce too.
+        // Re-associating the same entry has to produce a different salt too.
         await Molly.AssociateAsync(first.ProtectedId, "same-name", default);
-        byte[] nicknameNonce = (await _fixture.GetEntryAsync(IdOf(first))).EncryptedNickname![..24];
+        byte[] nicknameNonce = (await _fixture.GetEntryAsync(IdOf(first))).EncryptedNickname![..32];
 
         await Molly.AssociateAsync(first.ProtectedId, "same-name", default);
-        byte[] reassociatedNonce = (await _fixture.GetEntryAsync(IdOf(first))).EncryptedNickname![..24];
+        byte[] reassociatedNonce = (await _fixture.GetEntryAsync(IdOf(first))).EncryptedNickname![..32];
 
         Assert.NotEqual(nicknameNonce, reassociatedNonce);
     }
@@ -130,13 +150,13 @@ public sealed class MollyServiceTests : IClassFixture<MollyServiceFixture>
     {
         string tooShort = Convert.ToBase64String(new byte[16]);
 
-        Assert.Throws<ArgumentOutOfRangeException>(() => _fixture.CreateService(tooShort, MollyTestKeys.TransportPrivateKey));
+        Assert.Throws<ArgumentOutOfRangeException>(() => _fixture.CreateService(tooShort));
     }
 
     [Fact]
     public void Configuration_RejectsSecretsThatArentBase64()
     {
-        Assert.Throws<FormatException>(() => _fixture.CreateService("not base64!", MollyTestKeys.TransportPrivateKey));
+        Assert.Throws<FormatException>(() => _fixture.CreateService("not base64!"));
     }
 
     [Fact]
@@ -145,7 +165,7 @@ public sealed class MollyServiceTests : IClassFixture<MollyServiceFixture>
         string keyHash = MollyTestKeys.NewKeyHash();
         MollyLoginResult original = await RegisterAsync(keyHash);
 
-        MollyService otherServer = _fixture.CreateService(MollyTestKeys.OtherDatabaseKey, MollyTestKeys.TransportPrivateKey);
+        MollyService otherServer = _fixture.CreateService(MollyTestKeys.OtherDatabaseKey);
         MollyLoginResult result = await _fixture.LoginAsync(keyHash, otherServer);
 
         MollySealedIdTokens otherTokens = MollyTestKeys.CreateIdTokens(MollyTestKeys.OtherDatabaseKeyBytes);
@@ -570,7 +590,7 @@ public sealed class MollyServiceTests : IClassFixture<MollyServiceFixture>
         Assert.Equal(new MollyDeviceStatus(), Molly.TryDecryptDeviceStatus(entry));
 
         entry.EncryptedDeviceStatus = encrypted;
-        MollyService otherServer = _fixture.CreateService(MollyTestKeys.OtherDatabaseKey, MollyTestKeys.TransportPrivateKey);
+        MollyService otherServer = _fixture.CreateService(MollyTestKeys.OtherDatabaseKey);
         Assert.Equal(new MollyDeviceStatus(), otherServer.TryDecryptDeviceStatus(entry));
     }
 
@@ -1353,7 +1373,7 @@ public sealed class MollyServiceTests : IClassFixture<MollyServiceFixture>
     public async Task IssueRegistrationToken_WhileDisabled_IsOmittedButTheDashboardCanStillIssue()
     {
         var services = new ServiceConfiguration(new TestConfigurationService());
-        MollyService molly = _fixture.CreateService(MollyTestKeys.DatabaseKey, MollyTestKeys.TransportPrivateKey, serviceConfiguration: services);
+        MollyService molly = _fixture.CreateService(MollyTestKeys.DatabaseKey, serviceConfiguration: services);
         MollyLoginResult login = await RegisterAsync();
 
         services.DisableMollyDeviceRegistrationTokens = true;
@@ -1376,11 +1396,13 @@ public sealed class MollyServiceTests : IClassFixture<MollyServiceFixture>
     public void SetupCode_MatchesTheFormatTheClientParses()
     {
         // The same text as ControlServerSetupCodeTest in molly2.
-        byte[] key = [.. Enumerable.Range(0, 32).Select(i => (byte)i)];
+        var code = new MollySetupCode("https://mihubot.xyz/api/molly", Base64Url.EncodeToString([.. Enumerable.Range(0, 64).Select(i => (byte)i)]), "abc_DEF-123");
 
-        MollySetupCode code = MollySetupCode.Create("https://mihubot.xyz/api/molly", Convert.ToBase64String(key), "abc_DEF-123");
-
-        Assert.Equal("molly2://setup?url=https%3A%2F%2Fmihubot.xyz%2Fapi%2Fmolly&key=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8&token=abc_DEF-123", code.Text);
+        Assert.Equal("molly2://setup?url=https%3A%2F%2Fmihubot.xyz%2Fapi%2Fmolly&key=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-Pw&token=abc_DEF-123", code.Text);
         Assert.StartsWith("data:image/png;base64,", code.ToQrCodeDataUri(), StringComparison.Ordinal);
+
+        // The key pins the SHA-512 digest of the discovery bundle.
+        MollySetupCode created = MollySetupCode.Create(code.ApiUrl, Convert.ToBase64String(MollyTestKeys.TransportPublicKeyBytes), code.Token);
+        Assert.Equal(Base64Url.EncodeToString(SHA512.HashData(MollyTestKeys.TransportPublicKeyBytes)), created.Key);
     }
 }

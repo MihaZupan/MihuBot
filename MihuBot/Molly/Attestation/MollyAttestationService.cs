@@ -1,5 +1,4 @@
 using Microsoft.Extensions.Logging;
-using MihuBot.Configuration;
 using MihuBot.Molly.Api;
 
 #nullable enable
@@ -24,8 +23,8 @@ public sealed class MollyAttestationService
     private readonly MollyAttestationRevocations _revocations;
     private readonly ILogger<MollyAttestationService> _logger;
 
-    public MollyAttestationService(IConfiguration configuration, MollyAttestationTrustAnchors anchors, MollyAttestationRevocations revocations, ILogger<MollyAttestationService> logger)
-        : this(ParseApps(configuration[OptionalFeatures.MollyAttestationAppsName]), anchors, revocations, logger, TimeProvider.System)
+    public MollyAttestationService(MollyAttestationApps apps, MollyAttestationTrustAnchors anchors, MollyAttestationRevocations revocations, ILogger<MollyAttestationService> logger)
+        : this(apps.Apps, anchors, revocations, logger, TimeProvider.System)
     { }
 
     internal MollyAttestationService(IEnumerable<MollyAttestationApp> apps, MollyAttestationTrustAnchors anchors, MollyAttestationRevocations revocations, ILogger<MollyAttestationService> logger, TimeProvider time)
@@ -38,7 +37,7 @@ public sealed class MollyAttestationService
 
         if (allowedApps.Length == 0)
         {
-            _logger.LogWarning("{Key} isn't configured, so Molly logins from any well-formed app identity can enroll", OptionalFeatures.MollyAttestationAppsName);
+            _logger.LogWarning("No Molly attestation apps are configured in {File}, so Molly logins from any well-formed app identity can enroll", MollyKeyStore.FileName);
         }
     }
 
@@ -60,7 +59,7 @@ public sealed class MollyAttestationService
         }
 
         if (!MollyAttestationModeExtensions.TryParse(proof.Mode, out MollyAttestationMode mode) ||
-            !MollyService.TryDecodeBase64(proof.Signature, 1, MollyAttestationVerifier.MaxSignatureLength, out byte[] signature) ||
+            !Base64Helpers.TryDecodeBase64(proof.Signature, 1, MollyAttestationVerifier.MaxSignatureLength, out byte[] signature) ||
             !TryDecodeChain(proof.FreshChain, required: true, out byte[][] freshChain) ||
             !TryDecodeChain(proof.SigningKeyChain, required: false, out byte[][] signingKeyChain) ||
             !TryDecodeChain(proof.AttestKeyChain, required: false, out byte[][] attestKeyChain))
@@ -122,7 +121,7 @@ public sealed class MollyAttestationService
 
         for (int i = 0; i < encoded.Length; i++)
         {
-            if (!MollyService.TryDecodeBase64(encoded[i], 1, MollyAttestationCertificate.MaxEncodedLength, out decoded[i]))
+            if (!Base64Helpers.TryDecodeBase64(encoded[i], 1, MollyAttestationCertificate.MaxEncodedLength, out decoded[i]))
             {
                 return false;
             }
@@ -130,42 +129,5 @@ public sealed class MollyAttestationService
 
         chain = decoded;
         return true;
-    }
-
-    /// <summary>
-    /// <c>package:sha256hex</c> entries separated by commas. The digest is SHA-256 of the app's signing
-    /// certificate, as reported in <c>AttestationApplicationId</c>. Hex may be colon-separated.
-    /// </summary>
-    internal static MollyAttestationApp[] ParseApps(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            return [];
-        }
-
-        return [.. value.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Select(entry =>
-        {
-            int separator = entry.IndexOf(':', StringComparison.Ordinal);
-
-            if (separator <= 0)
-            {
-                throw new FormatException($"{OptionalFeatures.MollyAttestationAppsName} entries must be 'package:sha256hex'.");
-            }
-
-            string packageName = entry.Substring(0, separator).Trim();
-            byte[] digest = Convert.FromHexString(entry.Substring(separator + 1).Replace(":", "", StringComparison.Ordinal).Trim());
-
-            if (!MollyAttestationVerifier.IsValidPackageName(packageName))
-            {
-                throw new FormatException($"{OptionalFeatures.MollyAttestationAppsName} contains an invalid package name '{packageName}'.");
-            }
-
-            if (digest.Length != 32)
-            {
-                throw new FormatException($"{OptionalFeatures.MollyAttestationAppsName} digests must be SHA-256.");
-            }
-
-            return new MollyAttestationApp(packageName, digest);
-        })];
     }
 }

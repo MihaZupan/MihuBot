@@ -23,13 +23,14 @@ public sealed class MollySealedIdTokensTests
     public void TokensWithoutATimestamp_AreRejected()
     {
         // The format before tokens carried their issue time: just the encrypted id.
-        Span<byte> key = stackalloc byte[XAesGcm.KeySizeInBytes];
-        HKDF.DeriveKey(HashAlgorithmName.SHA512, MollyTestKeys.DatabaseKeyBytes, key, salt: default, "MihuBot.Molly.MollyIdProtector.v1"u8);
-        using var aead = new XAesGcm(key);
+        using var aead = new XAesGcm(DeriveTokenKey());
         string token = Convert.ToBase64String(aead.Encrypt(Guid.NewGuid().ToByteArray()));
 
         Assert.False(_tokens.TryUnprotect(token, out _, out _));
     }
+
+
+    private static byte[] DeriveTokenKey() => HKDF.DeriveKey(HashAlgorithmName.SHA512, MollyTestKeys.DatabaseKeyBytes, 32, salt: [], info: "MihuBot.Molly.MollyIdProtector.v1"u8.ToArray());
 
     [Fact]
     public void Tokens_DoNotRevealTheId()
@@ -139,29 +140,29 @@ public sealed class MollySealedIdTokensTests
     [Fact]
     public void Tokens_HaveTheExpectedLayout()
     {
-        // 24 byte XAES-256-GCM nonce + 16 byte encrypted Guid + 8 byte encrypted timestamp + 16 byte tag.
+        // 32 byte cascade salt + 16 byte encrypted Guid + 8 byte encrypted timestamp + 2 16 byte layer tags + 64 byte MAC.
         byte[] bytes = Convert.FromBase64String(_tokens.Protect(Guid.NewGuid(), DateTime.UtcNow));
 
-        Assert.Equal(24 + 16 + 8 + 16, bytes.Length);
+        Assert.Equal(32 + 16 + 8 + (2 * 16) + 64, bytes.Length);
     }
 
     [Fact]
-    public void Nonces_AreNotReusedAcrossTokens()
+    public void Salts_AreNotReusedAcrossTokens()
     {
-        HashSet<string> nonces = [];
+        HashSet<string> salts = [];
 
         for (int i = 0; i < 1000; i++)
         {
             byte[] bytes = Convert.FromBase64String(_tokens.Protect(Guid.NewGuid(), DateTime.UtcNow));
 
-            Assert.True(nonces.Add(Convert.ToHexString(bytes.AsSpan(0, 24))));
+            Assert.True(salts.Add(Convert.ToHexString(bytes.AsSpan(0, CascadeAead.SaltSizeInBytes))));
         }
     }
 
     [Fact]
     public void TokensOfTheWrongLength_AreRejected()
     {
-        foreach (int length in (int[])[1, 16, 32, 44, 56, 63, 65])
+        foreach (int length in (int[])[1, 16, 32, 44, 56, 63, 65, 231, 233])
         {
             Assert.False(_tokens.TryUnprotect(Convert.ToBase64String(new byte[length]), out _, out _));
         }
@@ -180,12 +181,11 @@ public sealed class MollySealedIdTokensTests
     [Fact]
     public void RandomTokens_AreRejected()
     {
-        // 24 byte nonce + 24 byte encrypted id and timestamp + 16 byte tag.
+        // The current token length, and that of tokens sealed with XAES-256-GCM before the cascade.
         for (int i = 0; i < 64; i++)
         {
-            string token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(64));
-
-            Assert.False(_tokens.TryUnprotect(token, out _, out _));
+            Assert.False(_tokens.TryUnprotect(Convert.ToBase64String(RandomNumberGenerator.GetBytes(16 + sizeof(long) + CascadeAead.OverheadInBytes)), out _, out _));
+            Assert.False(_tokens.TryUnprotect(Convert.ToBase64String(RandomNumberGenerator.GetBytes(64)), out _, out _));
         }
     }
 
