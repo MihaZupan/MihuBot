@@ -174,12 +174,9 @@ debug channel (see `MihuBot/Configuration/OptionalFeatures.cs`):
 | `Jellyfin:Host`+`ApiKey` | `!pirate` |
 
 Molly's keys live in `MollyKeys.json` in its key directory (owner-only). Back it up separately from the databases:
-without it, Molly data can't be read and every device needs a new setup code. On the first start with `Molly:Enabled`
-set, a configured `Molly:DatabaseKey` is imported; remove it from the configuration only once `MollyKeys.json` exists and
-is backed up. `AttestationApps` in that file optionally lists the Molly app builds allowed to enroll, as
-`package:sha256` entries (hex SHA-256 of the app signing certificate); without any, every well-formed app identity can
-enroll, and is pinned. While it has none, a comma-separated `Molly:AttestationApps` is imported. Edit the file only
-while the bot is stopped.
+without it, Molly data can't be read and every device needs a new setup code. `AttestationApps` in that file optionally
+lists the Molly app builds allowed to enroll, as `package:sha256` entries (hex SHA-256 of the app signing certificate);
+without any, every well-formed app identity can enroll, and is pinned. Edit the file only while the bot is stopped.
 Discovery keys rotate automatically every 30 days; devices that don't check in for that long need a new setup code.
 
 With Azure OpenAI configured, startup automatically downloads the local speech
@@ -203,19 +200,12 @@ For Molly, use a single instance or instance affinity. Avoid
 process dumps and memory snapshots that retain expired transport secrets.
 The client protocol is documented in [Molly's README](../MihuBot/Molly/README.md).
 
-The hybrid (X25519 + ML-KEM-1024) Molly transport replaces the X25519-only one, and `Molly:TransportPrivateKey`
-is no longer used. Set `Molly:Enabled=true`, which now turns Molly on, before starting the upgraded build. Before
-upgrading, ship the matching client and delete all file shares (they can't be read afterwards). After upgrading, every
-device needs a new setup code; until it has one and logs in, it can't unlock or receive lock and wipe commands.
-ML-KEM needs OpenSSL 3.5 or newer.
+`Molly:Enabled=true` turns Molly on. ML-KEM needs OpenSSL 3.5 or newer.
 
-Molly logins require Android attestation. Before upgrading, ship the attesting
-client (and optionally list its build in `AttestationApps`); older clients can no longer unlock and
-their existing sessions stop working. Back up `State/MihuBot-molly.db` first.
+Molly logins require Android attestation.
 New Molly devices need a setup code from the `/molly` dashboard (or from an enrolled
 device) to register.
-If startup fails with `UNIQUE constraint failed: mollyEntries.DerivedHash`,
-duplicate registrations exist and must be resolved by hand. Allow outbound HTTPS
+Allow outbound HTTPS
 to `android.googleapis.com` for the revocation list, cached in
 `State/MollyAttestationRevocations.json`. Revocations in it are never dropped
 automatically; to lift one, stop the app, remove its serial from the file and

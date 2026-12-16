@@ -223,14 +223,14 @@ public sealed class MollyRequestProtector : IDisposable
         return true;
     }
 
-    /// <summary>The envelope's optional <c>discoveryKeyId</c>: strict base64 of a key ID, and only in application requests.</summary>
+    /// <summary>The envelope's <c>discoveryKeyId</c>: strict base64 of a key ID, required in application requests and refused in discovery.</summary>
     private static bool TryGetDiscoveryKeyId(string? encoded, bool bootstrap, out MollyPublicKeyId? keyId)
     {
         keyId = null;
 
         if (encoded is null)
         {
-            return true;
+            return bootstrap;
         }
 
         if (bootstrap || !Base64Helpers.TryDecodeBase64(encoded, RecipientKeyIdLength, out byte[] decoded))

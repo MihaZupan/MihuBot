@@ -117,8 +117,8 @@ internal static class MollyShareCrypto
 
     /// <summary>
     /// <c>serverKey = CombinedHkdf(IKM = databaseKey, salt = empty, info = P || "server-key", L = 64)</c>, the key of every
-    /// party hash, request digest and at-rest key. Never <c>databaseKey</c> itself: logins used to HMAC client-chosen input
-    /// under it and store the result, so a client could otherwise make S store one of these values in the clear.
+    /// party hash, request digest and at-rest key. Never <c>databaseKey</c> itself, so it stays separate from the database key's
+    /// other uses.
     /// </summary>
     public static byte[] DeriveServerKey(ReadOnlySpan<byte> databaseKey)
     {

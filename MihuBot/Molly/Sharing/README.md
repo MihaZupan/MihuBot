@@ -314,7 +314,7 @@ that doesn't match their stored identity) automatically, and offer it for the ot
   one-byte field ID, followed by the slot as BE16 for per-trustee fields.
   Identities are stored as `HMAC-SHA512(serverKey, P || "party" || ACI || KEY)`.
   `serverKey = CombinedHKDF(IKM = databaseKey, salt = empty, info = P || "server-key", L = 64)`, never `databaseKey`
-  itself, which Molly logins used to HMAC client-chosen input with.
+  itself.
 
 ## Update hints
 

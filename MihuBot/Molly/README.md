@@ -98,7 +98,7 @@ If it approaches expiry without an update, refresh through discovery, allowing f
 Seal application requests to the advertised public key.
 
 The server knows which bundle the client pins: the one discovery is sealed to, and the `discoveryKeyId` of application
-requests (see "Plaintext framing"). It only includes `discoveryBundle` when that isn't the latest one, or isn't known.
+requests (see "Plaintext framing"). It only includes `discoveryBundle` when that isn't the latest one.
 When a descriptor carries it, store it and its SHA-512 digest as the pin for future discovery; without it, keep the current pin.
 Never use it for application requests. The server generates a new identity every 30 days and only keeps the latest and
 the previous one, so a client has to see an update within 30 days of a rotation to keep discovering without a new setup
@@ -207,8 +207,8 @@ Messages of at most 1024 bytes of data are padded to 1024 bytes, `share-*` actio
 Encrypt requests with `requestKey`.
 The data is a UTF-8 JSON envelope containing `action`, `timestamp` (current Unix seconds), `nonce`, an optional `proof`
 (see "Session proofs"), `discoveryKeyId` and `data`. `discoveryKeyId` is standard padded base64 of the pinned bundle's
-16-byte recipient key ID (`digest[0..16]`), so key updates only carry a newer bundle; send it in every application request
-and never in discovery, which rejects it.
+16-byte recipient key ID (`digest[0..16]`), so key updates only carry a newer bundle. It is required in every application
+request and rejected in discovery.
 The JSON `nonce` is standard padded base64 of 16 fresh random bytes and is separate from the AEAD salt.
 The server checks timestamp freshness and rejects recently used request nonces.
 Proofs bound to an exchange (attestation challenges, session proofs and file sharing identity proofs) cover both the

@@ -63,11 +63,26 @@ public sealed class MollyTestEnvelope : IDisposable
         }
     }
 
-    /// <summary>The plaintext request envelope, with <paramref name="data"/> spliced in as raw JSON.</summary>
-    public static string RequestJson(string action, string? data = null, string? nonce = null, long? timestamp = null, string? proof = null) =>
-        $$"""
-        {"action":{{JsonSerializer.Serialize(action)}},"timestamp":{{timestamp ?? Now()}},"nonce":{{JsonSerializer.Serialize(nonce ?? NewNonce())}},{{(proof is null ? "" : $"\"proof\":{JsonSerializer.Serialize(proof)},")}}"data":{{data ?? "null"}}}
-        """;
+    /// <summary>A <c>discoveryKeyId</c> no server identity has, so key updates always carry the discovery bundle.</summary>
+    public const string UnknownDiscoveryKeyId = "AAAAAAAAAAAAAAAAAAAAAA==";
+
+    public static string DiscoveryKeyIdOf(byte[] pinnedBundle) => Convert.ToBase64String(GetRecipientKeyId(pinnedBundle));
+
+    /// <summary>
+    /// The plaintext request envelope, with <paramref name="data"/> spliced in as raw JSON. The default
+    /// <paramref name="discoveryKeyId"/> is left out of discovery requests; null always leaves it out.
+    /// </summary>
+    public static string RequestJson(string action, string? data = null, string? nonce = null, long? timestamp = null, string? proof = null, string? discoveryKeyId = UnknownDiscoveryKeyId)
+    {
+        if (action == MollyApiActions.TransportKey && discoveryKeyId == UnknownDiscoveryKeyId)
+        {
+            discoveryKeyId = null;
+        }
+
+        return $$"""
+            {"action":{{JsonSerializer.Serialize(action)}},"timestamp":{{timestamp ?? Now()}},"nonce":{{JsonSerializer.Serialize(nonce ?? NewNonce())}},{{(proof is null ? "" : $"\"proof\":{JsonSerializer.Serialize(proof)},")}}{{(discoveryKeyId is null ? "" : $"\"discoveryKeyId\":{JsonSerializer.Serialize(discoveryKeyId)},")}}"data":{{data ?? "null"}}}
+            """;
+    }
 
     public byte[] EncryptRequest(string action, string? data = null, string? nonce = null, long? timestamp = null, int paddingLength = 0)
     {

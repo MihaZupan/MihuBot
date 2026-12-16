@@ -23,7 +23,7 @@ public sealed class MollyTestPki
 
     public static MollyAttestationApp App => new(PackageName, SignatureDigest);
 
-    /// <summary>The <c>Molly:AttestationApps</c> configuration value for <see cref="App"/>.</summary>
+    /// <summary>The <c>MollyKeys.json</c> <c>AttestationApps</c> entry for <see cref="App"/>.</summary>
     public static string AppsConfiguration => $"{PackageName}:{Convert.ToHexString(SignatureDigest)}";
 
     private MollyTestPki()

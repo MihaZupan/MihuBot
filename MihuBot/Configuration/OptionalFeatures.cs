@@ -36,13 +36,6 @@ public static class OptionalFeatures
     public static readonly OptionalFeature GoogleMaps = new("Map images for Telegram location updates", "GoogleMaps:ApiKey");
     public static readonly OptionalFeature Minecraft = new("Minecraft RCON (!mc, minecraft-remote page)", "Minecraft:Host", "Minecraft:RconPassword");
 
-    /// <summary>
-    /// The database key from before <see cref="MihuBot.Molly.MollyKeyStore"/>, imported once when the store is created:
-    /// mixed into stored key hashes and used to derive the at-rest encryption keys for entry fields and id tokens
-    /// (<see cref="MihuBot.Molly.MollySealedIdTokens"/>). Not part of <see cref="Molly"/>. Base64 encoded key material.
-    /// </summary>
-    public const string MollyDatabaseKeyName = "Molly:DatabaseKey";
-
     /// <summary>Enables Molly. Its keys are kept in <see cref="MollyKeyDirectoryName"/>, not configuration.</summary>
     public const string MollyEnabledName = "Molly:Enabled";
 
@@ -54,13 +47,6 @@ public static class OptionalFeatures
     public const string MollyKeyDirectoryName = "Molly:KeyDirectory";
 
     public static readonly OptionalFeature Molly = new("Molly remote lockout support (api/Molly, molly page)", MollyEnabledName);
-
-    /// <summary>
-    /// The Molly app builds allowed to enroll with Android key attestation from before <see cref="MihuBot.Molly.MollyKeyStore"/>,
-    /// imported once while the store has none: comma-separated <c>package:sha256hex</c> entries (SHA-256 of the app signing
-    /// certificate). Without any, every well-formed app identity can enroll, and is then pinned. Not part of <see cref="Molly"/>.
-    /// </summary>
-    public const string MollyAttestationAppsName = "Molly:AttestationApps";
 
     /// <summary>Azure Communication Services connection string used to send Molly alert emails.</summary>
     public const string MollyAlertEmailConnectionStringName = "Molly:AlertEmailConnectionString";

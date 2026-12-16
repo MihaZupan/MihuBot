@@ -36,7 +36,7 @@ public sealed record MollyExchangeContext(byte[] Header, byte[] RequestNonce, lo
 
     /// <summary>
     /// The discovery bundle the client has pinned: the recipient of discovery exchanges, the envelope's <c>discoveryKeyId</c>
-    /// otherwise. Null if unknown, in which case key updates always carry the newest bundle.
+    /// otherwise. Always set for decrypted requests; if null, key updates carry the newest bundle.
     /// </summary>
     public MollyPublicKeyId? DiscoveryKeyId { get; init; }
 

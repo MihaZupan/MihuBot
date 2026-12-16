@@ -3,7 +3,6 @@ using System.Buffers.Binary;
 using System.Buffers.Text;
 using System.Diagnostics.CodeAnalysis;
 using System.Security.Cryptography;
-using MihuBot.Configuration;
 using MihuBot.Helpers.Crypto;
 
 #nullable enable
@@ -45,7 +44,7 @@ public sealed class MollySealedIdTokens
     /// <param name="derivationInfo">Domain separation so this key can never coincide with another use of the database key.</param>
     public static MollySealedIdTokens CreateFromDatabaseKey(ReadOnlySpan<byte> databaseKey, ReadOnlySpan<byte> derivationInfo, bool urlSafe)
     {
-        ArgumentOutOfRangeException.ThrowIfLessThan(databaseKey.Length, MinDatabaseKeyLength, OptionalFeatures.MollyDatabaseKeyName);
+        ArgumentOutOfRangeException.ThrowIfLessThan(databaseKey.Length, MinDatabaseKeyLength, nameof(databaseKey));
 
         return new MollySealedIdTokens(CascadeAead.DeriveFrom(databaseKey, salt: default, derivationInfo), urlSafe);
     }

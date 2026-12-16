@@ -107,24 +107,6 @@ public sealed class MollyServiceTests : IClassFixture<MollyServiceFixture>
     }
 
     [Fact]
-    public void LegacyXAesGcmFields_AreStillDecrypted()
-    {
-        var entry = new MollyDbEntry { Id = Guid.NewGuid() };
-        byte[] associatedData = [.. entry.Id.ToByteArray(), 3]; // EncryptedField.DeviceStatus
-        byte[] key = HMACSHA512.HashData(MollyTestKeys.DatabaseKeyBytes, entry.Id.ToByteArray())[..32];
-
-        using (var legacyAead = new XAesGcm(key))
-        {
-            entry.EncryptedDeviceStatus = legacyAead.Encrypt("""{"BatteryLevel":42,"AppVersion":"1.0"}"""u8, associatedData);
-        }
-
-        Assert.Equal(new MollyDeviceStatus(BatteryLevel: 42, AppVersion: "1.0"), Molly.TryDecryptDeviceStatus(entry));
-
-        entry.EncryptedDeviceStatus[^1] ^= 0x01;
-        Assert.Equal(new MollyDeviceStatus(), Molly.TryDecryptDeviceStatus(entry));
-    }
-
-    [Fact]
     public async Task EncryptedValues_UseAFreshSaltEachTime()
     {
         MollyLoginResult first = await RegisterAsync();

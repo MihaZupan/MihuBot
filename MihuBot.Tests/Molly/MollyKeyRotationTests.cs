@@ -227,10 +227,9 @@ public sealed class MollyKeyRotationTests
     }
 
     [Theory]
-    [InlineData(null, true)]
     [InlineData("previous", true)]
     [InlineData("newest", false)]
-    public void KeyUpdates_OnlyCarryTheDiscoveryBundle_WhenTheClientDoesntPinTheNewest(string? pinned, bool includesBundle)
+    public void KeyUpdates_OnlyCarryTheDiscoveryBundle_WhenTheClientDoesntPinTheNewest(string pinned, bool includesBundle)
     {
         var time = new ManualTimeProvider();
         byte[][] identities = [MollyTestKeys.TransportPrivateKeyBytes, MollyTestKeys.OtherTransportPrivateKeyBytes];
@@ -238,12 +237,8 @@ public sealed class MollyKeyRotationTests
         using var client = new MollyTestEnvelope(server.GetTransportKey());
         time.Advance(MollyTransportKeyRing.RotationInterval);
 
-        string json = MollyTestEnvelope.RequestJson("ping", timestamp: time.GetUtcNow().ToUnixTimeSeconds());
-
-        if (pinned is not null)
-        {
-            json = WithDiscoveryKeyId(json, pinned == "newest" ? MollyTestKeys.OtherTransportPublicKeyBytes : MollyTestKeys.TransportPublicKeyBytes);
-        }
+        byte[] pinnedBundle = pinned == "newest" ? MollyTestKeys.OtherTransportPublicKeyBytes : MollyTestKeys.TransportPublicKeyBytes;
+        string json = MollyTestEnvelope.RequestJson("ping", timestamp: time.GetUtcNow().ToUnixTimeSeconds(), discoveryKeyId: MollyTestEnvelope.DiscoveryKeyIdOf(pinnedBundle));
 
         Assert.True(server.TryDecryptRequest(client.Encrypt(json), out _, out byte[]? responseKey, out MollyExchangeContext? exchange));
         JsonElement update = client.DecryptResponse(server.EncryptResponse(new MollyApiResponse { Status = "ok" }, responseKey, exchange)).GetProperty("transportKey");
@@ -275,27 +270,25 @@ public sealed class MollyKeyRotationTests
 
     [Theory]
     [InlineData("transport-key", "valid")]
+    [InlineData("ping", "missing")]
     [InlineData("ping", "short")]
     [InlineData("ping", "whitespace")]
-    public void DiscoveryKeyIds_AreRejected_WhenMalformedOrInDiscovery(string action, string kind)
+    public void DiscoveryKeyIds_AreRejected_WhenMissingOrMalformedOrInDiscovery(string action, string kind)
     {
         using var server = new MollyRequestProtector(MollyTestKeys.TransportPrivateKeyBytes);
         using var client = new MollyTestEnvelope(action == "ping" ? Convert.FromBase64String(server.GetTransportKey().PublicKey) : MollyTestKeys.TransportPublicKeyBytes);
-        string keyId = Convert.ToBase64String(MollyTestEnvelope.GetRecipientKeyId(MollyTestKeys.TransportPublicKeyBytes));
+        string keyId = MollyTestEnvelope.DiscoveryKeyIdOf(MollyTestKeys.TransportPublicKeyBytes);
 
-        string encoded = kind switch
+        string? encoded = kind switch
         {
+            "missing" => null,
             "short" => Convert.ToBase64String(new byte[MollyRequestProtector.RecipientKeyIdLength - 1]),
             "whitespace" => keyId.Insert(4, " ").Substring(0, keyId.Length),
             _ => keyId,
         };
 
-        string json = $"{{\"discoveryKeyId\":{JsonSerializer.Serialize(encoded)},{MollyTestEnvelope.RequestJson(action).TrimStart()[1..]}";
-        Assert.False(server.TryDecryptRequest(client.Encrypt(json), out _, out _, out _));
+        Assert.False(server.TryDecryptRequest(client.Encrypt(MollyTestEnvelope.RequestJson(action, discoveryKeyId: encoded)), out _, out _, out _));
     }
-
-    private static string WithDiscoveryKeyId(string requestJson, byte[] pinnedBundle) =>
-        $"{{\"discoveryKeyId\":{JsonSerializer.Serialize(Convert.ToBase64String(MollyTestEnvelope.GetRecipientKeyId(pinnedBundle)))},{requestJson.TrimStart()[1..]}";
 
     [Fact]
     public void DelayedMaintenance_ReplacesExpiredKeys()
@@ -684,7 +677,7 @@ public sealed class MollyKeyRotationTests
     {
         using var server = new MollyRequestProtector(MollyTestKeys.TransportPrivateKeyBytes);
         using var bootstrap = new MollyTestEnvelope();
-        Assert.False(server.TryDecryptRequest(bootstrap.EncryptRequest(action, data), out _, out _, out _));
+        Assert.False(server.TryDecryptRequest(bootstrap.Encrypt(MollyTestEnvelope.RequestJson(action, data, discoveryKeyId: null)), out _, out _, out _));
     }
 
     [Fact]

@@ -129,13 +129,10 @@ public sealed class MollyServiceRegistrationTests
         Assert.False(Configuration().IsConfigured(OptionalFeatures.Molly));
     }
 
-    [Theory]
-    [InlineData("Molly:DatabaseKey")]
-    [InlineData("Molly:KeyDirectory")]
-    public void TheFeature_IsDisabled_WithoutItsFlag(string configuredKey)
+    [Fact]
+    public void TheFeature_IsDisabled_WithoutItsFlag()
     {
-        // Legacy keys and the key directory alone don't enable it.
-        Assert.False(Configuration((configuredKey, "value")).IsConfigured(OptionalFeatures.Molly));
+        Assert.False(Configuration(("Molly:KeyDirectory", "value")).IsConfigured(OptionalFeatures.Molly));
     }
 
     [Theory]

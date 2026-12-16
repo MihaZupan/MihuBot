@@ -129,7 +129,7 @@ public sealed class MollyRequestProtectorTests : IDisposable
     [Fact]
     public void ARequestWithoutAnAction_IsRejected()
     {
-        byte[] body = _client.Encrypt($$"""{"timestamp":{{_time.GetUtcNow().ToUnixTimeSeconds()}},"nonce":"{{MollyTestEnvelope.NewNonce()}}"}""");
+        byte[] body = _client.Encrypt($$"""{"timestamp":{{_time.GetUtcNow().ToUnixTimeSeconds()}},"nonce":"{{MollyTestEnvelope.NewNonce()}}","discoveryKeyId":"{{MollyTestEnvelope.UnknownDiscoveryKeyId}}"}""");
 
         Assert.False(_protector.TryDecryptRequest(body, out _, out _, out _));
     }
@@ -180,7 +180,7 @@ public sealed class MollyRequestProtectorTests : IDisposable
     [InlineData("AAAAAAAAAAAAAAAAAAAAAAAA")]        // 24 chars but decodes to 18 bytes, not 16.
     public void AMalformedNonce_IsRejected(string? nonce)
     {
-        byte[] body = _client.Encrypt($$"""{"action":"ping","timestamp":{{_time.GetUtcNow().ToUnixTimeSeconds()}},"nonce":{{JsonSerializer.Serialize(nonce)}}}""");
+        byte[] body = _client.Encrypt($$"""{"action":"ping","timestamp":{{_time.GetUtcNow().ToUnixTimeSeconds()}},"nonce":{{JsonSerializer.Serialize(nonce)}},"discoveryKeyId":"{{MollyTestEnvelope.UnknownDiscoveryKeyId}}"}""");
 
         Assert.False(_protector.TryDecryptRequest(body, out _, out _, out _));
     }

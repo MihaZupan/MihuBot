@@ -1,10 +1,10 @@
 using System.Security.Cryptography;
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 using MihuBot.Helpers.Crypto;
 using MihuBot.Molly;
 using MihuBot.Molly.Attestation;
+using Newtonsoft.Json.Linq;
 
 namespace MihuBot.Tests.Molly;
 
@@ -17,13 +17,13 @@ public sealed class MollyKeyStoreTests
         string directory = Path.Combine(temp.Path, "keys");
         var time = new FakeTimeProvider(DateTimeOffset.FromUnixTimeSeconds(1_800_000_000));
 
-        var store = new MollyKeyStore(directory, legacyConfiguration: null, NullLogger.Instance, time);
+        var store = new MollyKeyStore(directory, NullLogger.Instance, time);
         IReadOnlyList<byte[]> identities = store.GetTransportIdentities();
         Assert.Equal(MollyHybridKem.PrivateKeyLength, Assert.Single(identities).Length);
         Assert.Equal(MollyKeyStore.DatabaseKeyLength, store.DatabaseKeys.Current.Length);
         Assert.Same(identities, store.GetTransportIdentities());
 
-        var restarted = new MollyKeyStore(directory, legacyConfiguration: null, NullLogger.Instance, time);
+        var restarted = new MollyKeyStore(directory, NullLogger.Instance, time);
         Assert.Equal(identities, restarted.GetTransportIdentities());
         Assert.Equal(store.DatabaseKeys.Current, restarted.DatabaseKeys.Current);
         Assert.Equal([MollyKeyStore.FileName], Directory.GetFiles(directory).Select(Path.GetFileName));
@@ -35,57 +35,23 @@ public sealed class MollyKeyStoreTests
     }
 
     [Fact]
-    public void FirstStart_ImportsTheConfiguredDatabaseKey_OnlyOnce()
+    public void AttestationApps_AreLoadedFromTheFile()
     {
         using var directory = new TempDirectory();
-        IConfiguration legacy = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["Molly:DatabaseKey"] = MollyTestKeys.OtherDatabaseKey })
-            .Build();
+        Assert.Empty(new MollyKeyStore(directory.Path, NullLogger.Instance, TimeProvider.System).AttestationApps.Apps);
 
-        var store = new MollyKeyStore(directory.Path, legacy, NullLogger.Instance, TimeProvider.System);
-        Assert.Equal(MollyTestKeys.OtherDatabaseKeyBytes, store.DatabaseKeys.Current);
+        string path = Path.Combine(directory.Path, MollyKeyStore.FileName);
+        JObject keys = JObject.Parse(File.ReadAllText(path));
+        keys["AttestationApps"] = new JArray(MollyTestPki.AppsConfiguration);
+        File.WriteAllText(path, keys.ToString());
 
-        IConfiguration changed = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["Molly:DatabaseKey"] = Convert.ToBase64String(new byte[32]) })
-            .Build();
-
-        var restarted = new MollyKeyStore(directory.Path, changed, NullLogger.Instance, TimeProvider.System);
-        Assert.Equal(MollyTestKeys.OtherDatabaseKeyBytes, restarted.DatabaseKeys.Current);
-    }
-
-    [Fact]
-    public void ConfiguredAttestationApps_AreImported_WhileTheStoreHasNone()
-    {
-        using var directory = new TempDirectory();
-        IConfiguration unset = new ConfigurationBuilder().Build();
-        IConfiguration configured = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["Molly:AttestationApps"] = $" {MollyTestPki.AppsConfiguration} , " })
-            .Build();
-
-        Assert.Empty(new MollyKeyStore(directory.Path, unset, NullLogger.Instance, TimeProvider.System).AttestationApps.Apps);
-
-        MollyAttestationApp app = Assert.Single(new MollyKeyStore(directory.Path, configured, NullLogger.Instance, TimeProvider.System).AttestationApps.Apps);
+        MollyAttestationApp app = Assert.Single(new MollyKeyStore(directory.Path, NullLogger.Instance, TimeProvider.System).AttestationApps.Apps);
         Assert.Equal(MollyTestPki.App.PackageName, app.PackageName);
         Assert.Equal(MollyTestPki.App.SignatureDigest, app.SignatureDigest);
 
-        // Only the stored apps count from now on.
-        IConfiguration changed = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["Molly:AttestationApps"] = $"other.app:{Convert.ToHexString(new byte[32])}" })
-            .Build();
-
-        Assert.Equal(MollyTestPki.App.PackageName, Assert.Single(new MollyKeyStore(directory.Path, changed, NullLogger.Instance, TimeProvider.System).AttestationApps.Apps).PackageName);
-    }
-
-    [Fact]
-    public void MalformedAttestationApps_FailStartup_WithoutBeingStored()
-    {
-        using var directory = new TempDirectory();
-        IConfiguration malformed = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["Molly:AttestationApps"] = "im.molly2.app:1234" })
-            .Build();
-
-        Assert.Throws<FormatException>(() => new MollyKeyStore(directory.Path, malformed, NullLogger.Instance, TimeProvider.System));
-        Assert.Empty(new MollyKeyStore(directory.Path, legacyConfiguration: null, NullLogger.Instance, TimeProvider.System).AttestationApps.Apps);
+        keys["AttestationApps"] = new JArray("im.molly2.app:1234");
+        File.WriteAllText(path, keys.ToString());
+        Assert.Throws<FormatException>(() => new MollyKeyStore(directory.Path, NullLogger.Instance, TimeProvider.System));
     }
 
     [Fact]
@@ -93,7 +59,7 @@ public sealed class MollyKeyStoreTests
     {
         using var directory = new TempDirectory();
         var time = new FakeTimeProvider(DateTimeOffset.FromUnixTimeSeconds(1_800_000_000));
-        var store = new MollyKeyStore(directory.Path, legacyConfiguration: null, NullLogger.Instance, time);
+        var store = new MollyKeyStore(directory.Path, NullLogger.Instance, time);
         byte[] first = Assert.Single(store.GetTransportIdentities());
 
         time.Advance(MollyKeyStore.IdentityRotationInterval - TimeSpan.FromSeconds(1));
@@ -110,7 +76,7 @@ public sealed class MollyKeyStoreTests
         Assert.Equal([rotated[1], again[1]], again);
         Assert.NotEqual(rotated[1], again[1]);
 
-        Assert.Equal(again, new MollyKeyStore(directory.Path, legacyConfiguration: null, NullLogger.Instance, time).GetTransportIdentities());
+        Assert.Equal(again, new MollyKeyStore(directory.Path, NullLogger.Instance, time).GetTransportIdentities());
     }
 
     [Fact]
@@ -120,7 +86,7 @@ public sealed class MollyKeyStoreTests
         // Separate clocks, so the store can skip ahead without the ring generating a rotating key every 30 seconds.
         var storeTime = new FakeTimeProvider(DateTimeOffset.UtcNow);
         var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
-        var store = new MollyKeyStore(directory.Path, legacyConfiguration: null, NullLogger.Instance, storeTime);
+        var store = new MollyKeyStore(directory.Path, NullLogger.Instance, storeTime);
         using var server = new MollyRequestProtector(store.GetTransportIdentities, time);
         byte[] first = Convert.FromBase64String(server.GetTransportKey().DiscoveryBundle!);
         var firstId = new MollyPublicKeyId(MollyTestEnvelope.GetRecipientKeyId(first));

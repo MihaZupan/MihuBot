@@ -20,19 +20,6 @@ public sealed class MollySealedIdTokensTests
     }
 
     [Fact]
-    public void TokensWithoutATimestamp_AreRejected()
-    {
-        // The format before tokens carried their issue time: just the encrypted id.
-        using var aead = new XAesGcm(DeriveTokenKey());
-        string token = Convert.ToBase64String(aead.Encrypt(Guid.NewGuid().ToByteArray()));
-
-        Assert.False(_tokens.TryUnprotect(token, out _, out _));
-    }
-
-
-    private static byte[] DeriveTokenKey() => HKDF.DeriveKey(HashAlgorithmName.SHA512, MollyTestKeys.DatabaseKeyBytes, 32, salt: [], info: "MihuBot.Molly.MollyIdProtector.v1"u8.ToArray());
-
-    [Fact]
     public void Tokens_DoNotRevealTheId()
     {
         Guid id = Guid.NewGuid();
@@ -181,11 +168,9 @@ public sealed class MollySealedIdTokensTests
     [Fact]
     public void RandomTokens_AreRejected()
     {
-        // The current token length, and that of tokens sealed with XAES-256-GCM before the cascade.
         for (int i = 0; i < 64; i++)
         {
             Assert.False(_tokens.TryUnprotect(Convert.ToBase64String(RandomNumberGenerator.GetBytes(16 + sizeof(long) + CascadeAead.OverheadInBytes)), out _, out _));
-            Assert.False(_tokens.TryUnprotect(Convert.ToBase64String(RandomNumberGenerator.GetBytes(64)), out _, out _));
         }
     }
 

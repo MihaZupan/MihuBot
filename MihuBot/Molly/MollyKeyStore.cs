@@ -10,9 +10,7 @@ namespace MihuBot.Molly;
 /// <summary>
 /// The server-managed Molly keys, kept in a single file (<see cref="FileName"/>) in the owner-only
 /// <see cref="OptionalFeatures.MollyKeyDirectoryName"/>: the static transport identities, the database key and the
-/// allowed attestation apps. Missing keys are generated on startup; a database key and attestation apps configured from
-/// before the store existed (<see cref="OptionalFeatures.MollyDatabaseKeyName"/>,
-/// <see cref="OptionalFeatures.MollyAttestationAppsName"/>) are imported once instead.
+/// allowed attestation apps. Missing keys are generated on startup.
 /// </summary>
 /// <remarks>
 /// Transport identities only authenticate discovery. A new one is generated every <see cref="IdentityRotationInterval"/>
@@ -40,11 +38,10 @@ public sealed class MollyKeyStore
     public MollyAttestationApps AttestationApps { get; }
 
     public MollyKeyStore(IConfiguration configuration, ILogger<MollyKeyStore> logger)
-        : this(configuration[OptionalFeatures.MollyKeyDirectoryName] is { Length: > 0 } directory ? directory : Path.Combine(Constants.StateDirectory, "MollyKeys"), configuration, logger, TimeProvider.System)
+        : this(configuration[OptionalFeatures.MollyKeyDirectoryName] is { Length: > 0 } directory ? directory : Path.Combine(Constants.StateDirectory, "MollyKeys"), logger, TimeProvider.System)
     { }
 
-    /// <param name="legacyConfiguration">Where to import a database key and attestation apps configured before the store existed from, if any.</param>
-    internal MollyKeyStore(string directory, IConfiguration? legacyConfiguration, ILogger logger, TimeProvider time)
+    internal MollyKeyStore(string directory, ILogger logger, TimeProvider time)
     {
         _logger = logger;
         _time = time;
@@ -64,9 +61,7 @@ public sealed class MollyKeyStore
         {
             if (keys.DatabaseKey is null)
             {
-                keys.DatabaseKey = legacyConfiguration?[OptionalFeatures.MollyDatabaseKeyName] is { Length: > 0 }
-                    ? MollyDatabaseKeys.FromConfiguration(legacyConfiguration).Current
-                    : RandomNumberGenerator.GetBytes(DatabaseKeyLength);
+                keys.DatabaseKey = RandomNumberGenerator.GetBytes(DatabaseKeyLength);
 
                 _logger.LogInformation("Created the Molly key store at {Path}", path);
             }
@@ -74,15 +69,6 @@ public sealed class MollyKeyStore
             if (keys.TransportIdentities.Length == 0)
             {
                 keys.TransportIdentities = [NewIdentity()];
-            }
-
-            if (keys.AttestationApps is null && legacyConfiguration?[OptionalFeatures.MollyAttestationAppsName] is { Length: > 0 } apps)
-            {
-                string[] entries = apps.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-
-                // Validated before anything is written.
-                MollyAttestationApps.Parse(entries);
-                keys.AttestationApps = entries;
             }
         });
 
