@@ -178,6 +178,8 @@ without it, Molly data can't be read and every device needs a new setup code. `A
 lists the Molly app builds allowed to enroll, as `package:sha256` entries (hex SHA-256 of the app signing certificate);
 without any, every well-formed app identity can enroll, and is pinned. Edit the file only while the bot is stopped.
 Discovery keys rotate automatically every 30 days; devices that don't check in for that long need a new setup code.
+**Rotate now** under Keys on the `/molly` admin dashboard rotates it immediately; the replaced key also stays usable for
+30 days.
 
 With Azure OpenAI configured, startup automatically downloads the local speech
 model to `/data/State/Whisper/ggml-small.en.bin` if missing. Allow outbound HTTPS

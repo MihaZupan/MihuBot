@@ -66,17 +66,21 @@ public sealed class MollyTestEnvelope : IDisposable
     /// <summary>A <c>discoveryKeyId</c> no server identity has, so key updates always carry the discovery bundle.</summary>
     public const string UnknownDiscoveryKeyId = "AAAAAAAAAAAAAAAAAAAAAA==";
 
+    /// <summary>Stands for the <c>discoveryKeyId</c> of <see cref="MollyTestKeys.TransportPublicKeyBytes"/>, the usual test identity.</summary>
+    public const string TestIdentityDiscoveryKeyId = "test-identity";
+
     public static string DiscoveryKeyIdOf(byte[] pinnedBundle) => Convert.ToBase64String(GetRecipientKeyId(pinnedBundle));
 
     /// <summary>
     /// The plaintext request envelope, with <paramref name="data"/> spliced in as raw JSON. The default
-    /// <paramref name="discoveryKeyId"/> is left out of discovery requests; null always leaves it out.
+    /// <paramref name="discoveryKeyId"/> pins the usual test identity and is left out of discovery requests; null always
+    /// leaves it out.
     /// </summary>
-    public static string RequestJson(string action, string? data = null, string? nonce = null, long? timestamp = null, string? proof = null, string? discoveryKeyId = UnknownDiscoveryKeyId)
+    public static string RequestJson(string action, string? data = null, string? nonce = null, long? timestamp = null, string? proof = null, string? discoveryKeyId = TestIdentityDiscoveryKeyId)
     {
-        if (action == MollyApiActions.TransportKey && discoveryKeyId == UnknownDiscoveryKeyId)
+        if (discoveryKeyId == TestIdentityDiscoveryKeyId)
         {
-            discoveryKeyId = null;
+            discoveryKeyId = action == MollyApiActions.TransportKey ? null : DiscoveryKeyIdOf(MollyTestKeys.TransportPublicKeyBytes);
         }
 
         return $$"""

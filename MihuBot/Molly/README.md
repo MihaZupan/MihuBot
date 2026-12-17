@@ -100,9 +100,9 @@ Seal application requests to the advertised public key.
 The server knows which bundle the client pins: the one discovery is sealed to, and the `discoveryKeyId` of application
 requests (see "Plaintext framing"). It only includes `discoveryBundle` when that isn't the latest one.
 When a descriptor carries it, store it and its SHA-512 digest as the pin for future discovery; without it, keep the current pin.
-Never use it for application requests. The server generates a new identity every 30 days and only keeps the latest and
-the previous one, so a client has to see an update within 30 days of a rotation to keep discovering without a new setup
-code.
+Never use it for application requests. The server generates a new identity every 30 days (or when an admin rotates it) and
+keeps a replaced one for 30 days after its successor was generated, so a client has to see an update within 30 days of a
+rotation to keep discovering without a new setup code.
 
 ## Wire format and derivation
 
@@ -218,11 +218,12 @@ before building such a proof, and send the same values in the envelope.
 Response bytes are `salt (32) || ciphertext || mac (64)`, encrypted with `responseKey`; the data after removing padding is a UTF-8 JSON `status`/`data` envelope.
 The separate directional keys prevent a request ciphertext from authenticating as a response.
 
-When an application request used an older in-memory key, its response also contains a top-level
-`transportKey` object like the discovery descriptor, regardless of the operation's status.
+When an application request used an older in-memory key, or its `discoveryKeyId` isn't the latest identity's, its
+response also contains a top-level `transportKey` object like the discovery descriptor, regardless of the operation's status.
 The server selects this update when encrypting the response, including if rotation occurred during the operation.
 Authenticate the response before accepting the descriptor, and use its key for subsequent requests.
-Responses to requests using the current key omit `transportKey`; discovery still returns its descriptor in `data`.
+Responses to requests using the current key and pinning the latest identity omit `transportKey`; discovery still returns its
+descriptor in `data`.
 Regularly interacting clients can follow these updates without periodically repeating discovery.
 
 ## Key lifecycle and recovery

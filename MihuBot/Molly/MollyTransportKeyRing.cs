@@ -73,7 +73,8 @@ internal sealed class MollyTransportKeyRing : IDisposable
         KeySnapshot snapshot = ReadSnapshot();
         if (recipientKeyId == snapshot.Current.KeyId)
         {
-            return null;
+            // The key is current, but a client pinning an older identity still learns the newest one.
+            return discoveryKeyId is { } pinned && pinned != snapshot.Identities[^1].Key.KeyId ? snapshot.Descriptor : null;
         }
 
         foreach (Identity identity in snapshot.Identities)

@@ -6,6 +6,7 @@
 @inject MollyService molly
 @inject MollyShareService shares
 @inject MollyRequestProtector protector
+@inject MollyKeyStore keyStore
 @inject NavigationManager navigation
 @implements IDisposable
 
@@ -540,6 +541,37 @@ else
     </table>
 }
 
+@if (IsAdmin)
+{
+    <h2>Keys</h2>
+
+    <p>
+        Discovery key: generated @keyStore.NewestTransportIdentityCreatedAt.UtcDateTime.ToString("yyyy-MM-dd HH:mm") UTC.
+        @if (_pendingRotateDiscoveryKey)
+        {
+            <button type="button" class="btn btn-sm btn-warning ms-2" disabled="@_busy" @onclick="RotateDiscoveryKeyAsync">
+                Confirm rotation
+            </button>
+            <button type="button" class="btn btn-sm btn-secondary ms-2" disabled="@_busy" @onclick="() => _pendingRotateDiscoveryKey = false">
+                Cancel
+            </button>
+        }
+        else
+        {
+            <button type="button" class="btn btn-sm btn-outline-warning ms-2" disabled="@_busy"
+                    title="Generates a new discovery key now. The current one stays usable for 30 days, so devices and setup codes have time to move to the new one."
+                    @onclick="() => _pendingRotateDiscoveryKey = true">
+                Rotate now
+            </button>
+        }
+    </p>
+
+    @if (_keyMessage is { } message)
+    {
+        <div class="alert alert-secondary" role="alert">@message</div>
+    }
+}
+
 @code
 {
 #nullable enable
@@ -733,6 +765,25 @@ else
         await RunAsync("delete share", () => shares.AdminDeleteAsync(share.Id));
     }
 
+    private bool _pendingRotateDiscoveryKey;
+
+    private string? _keyMessage;
+
+    private async Task RotateDiscoveryKeyAsync()
+    {
+        if (!IsAdmin)
+        {
+            return;
+        }
+
+        await RunAsync("rotate the discovery key", () =>
+        {
+            keyStore.RotateTransportIdentity();
+            _keyMessage = "Rotated. Devices get the new discovery key with their next request; new setup codes use it within seconds.";
+            return Task.CompletedTask;
+        });
+    }
+
     private sealed record SetupCodeView(MollySetupCode Code, string QrCode, DateTime ExpiresAt);
 
     private SetupCodeView? _setupCode;
@@ -774,6 +825,7 @@ else
             _pendingClearAlertsId = null;
             _pendingDeleteAlertId = null;
             _pendingDeleteShareId = null;
+            _pendingRotateDiscoveryKey = false;
             await RefreshAsync();
         }
         finally

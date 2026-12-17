@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using System.Reflection;
 using System.Text.RegularExpressions;
 using MihuBot.Components;
@@ -144,8 +145,10 @@ public sealed class MollyDashboardTests(MollyServiceFixture fixture) : MollyShar
 
     private async Task<string> RenderDashboardAsync(bool isAdmin = false)
     {
+        using var keyDirectory = new TempDirectory();
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddSingleton(new MollyKeyStore(keyDirectory.Path, NullLogger.Instance, TimeProvider.System));
         services.AddSingleton(_fixture.Service);
         services.AddSingleton(_shares);
         services.AddSingleton(_protector);

@@ -215,7 +215,9 @@ public sealed class MollyKeyRotationTests
             Assert.NotEqual(first.PublicKey, advertised.PublicKey);
             Assert.Equal(current.PublicKey, advertised.PublicKey);
             Assert.Equal(current.ExpiresAt, advertised.ExpiresAt);
-            Assert.Equal(current.DiscoveryBundle, advertised.DiscoveryBundle);
+
+            // The client already pins the server's only identity.
+            Assert.Null(advertised.DiscoveryBundle);
 
             using var updatedClient = new MollyTestEnvelope(advertised);
             byte[] updatedBody = updatedClient.EncryptRequest("ping", timestamp: time.GetUtcNow().ToUnixTimeSeconds());
@@ -223,6 +225,31 @@ public sealed class MollyKeyRotationTests
             byte[] updatedResponse = server.EncryptResponse(response, responseKey, exchange);
             CryptographicOperations.ZeroMemory(responseKey);
             Assert.False(updatedClient.DecryptResponse(updatedResponse).TryGetProperty("transportKey", out _));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RequestsToTheCurrentKey_OnlyGetAnUpdate_WhenTheirPinIsStale(bool stalePin)
+    {
+        byte[][] identities = [MollyTestKeys.TransportPrivateKeyBytes, MollyTestKeys.OtherTransportPrivateKeyBytes];
+        using var server = new MollyRequestProtector(() => identities);
+        MollyTransportKeyResponse current = server.GetTransportKey();
+        using var client = new MollyTestEnvelope(current);
+
+        byte[] pinnedBundle = stalePin ? MollyTestKeys.TransportPublicKeyBytes : MollyTestKeys.OtherTransportPublicKeyBytes;
+        string json = MollyTestEnvelope.RequestJson("ping", discoveryKeyId: MollyTestEnvelope.DiscoveryKeyIdOf(pinnedBundle));
+
+        Assert.True(server.TryDecryptRequest(client.Encrypt(json), out _, out byte[]? responseKey, out MollyExchangeContext? exchange));
+        JsonElement response = client.DecryptResponse(server.EncryptResponse(new MollyApiResponse { Status = "ok" }, responseKey, exchange));
+
+        Assert.Equal(stalePin, response.TryGetProperty("transportKey", out JsonElement update));
+
+        if (stalePin)
+        {
+            Assert.Equal(current.PublicKey, update.GetProperty("publicKey").GetString());
+            Assert.Equal(Convert.ToBase64String(MollyTestKeys.OtherTransportPublicKeyBytes), update.GetProperty("discoveryBundle").GetString());
         }
     }
 

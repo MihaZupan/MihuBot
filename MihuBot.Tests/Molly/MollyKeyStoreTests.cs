@@ -80,6 +80,39 @@ public sealed class MollyKeyStoreTests
     }
 
     [Fact]
+    public void TransportIdentities_CanBeRotatedOnDemand()
+    {
+        using var directory = new TempDirectory();
+        var time = new FakeTimeProvider(DateTimeOffset.FromUnixTimeSeconds(1_800_000_000));
+        var store = new MollyKeyStore(directory.Path, NullLogger.Instance, time);
+        byte[] first = Assert.Single(store.GetTransportIdentities());
+
+        // Back to back: nothing is dropped, as the replaced identities are kept for their retention.
+        time.Advance(TimeSpan.FromDays(1));
+        store.RotateTransportIdentity();
+        time.Advance(TimeSpan.FromDays(1));
+        store.RotateTransportIdentity();
+        IReadOnlyList<byte[]> rotated = store.GetTransportIdentities();
+        Assert.Equal(3, rotated.Count);
+        Assert.Equal(first, rotated[0]);
+        Assert.Equal(time.GetUtcNow(), store.NewestTransportIdentityCreatedAt);
+        Assert.Equal(rotated, new MollyKeyStore(directory.Path, NullLogger.Instance, time).GetTransportIdentities());
+
+        // Each is dropped once its successor is as old as the retention.
+        time.Advance(MollyKeyStore.IdentityRetention - TimeSpan.FromDays(1) - TimeSpan.FromSeconds(1));
+        Assert.Same(rotated, store.GetTransportIdentities());
+
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal([rotated[1], rotated[2]], store.GetTransportIdentities());
+
+        // The newest is now due for its automatic rotation, too.
+        time.Advance(TimeSpan.FromDays(1));
+        IReadOnlyList<byte[]> latest = store.GetTransportIdentities();
+        Assert.Equal(2, latest.Count);
+        Assert.Equal(rotated[2], latest[0]);
+    }
+
+    [Fact]
     public void Protector_FollowsIdentityRotations_AndServesEncryptedDiscoveryBundles()
     {
         using var directory = new TempDirectory();
